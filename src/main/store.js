@@ -121,7 +121,6 @@ function defaultSettings() {
     antigravityCooldownMinutes: 15,
     minimizeToTray: true,
     desktopNotifications: true,
-    autoForkOnWriterConflict: true,
     schedulerEnabled: true,
     defaultCodexModel: '',
     defaultCodexPermission: 'approve-for-me',
@@ -149,6 +148,10 @@ function makeQueueItem(text, extra = {}) {
     nextRetryAt: null,
     lastError: null,
     lastSummary: '',
+    lastProgress: '',
+    progressAt: null,
+    progressTurnId: null,
+    stopState: null,
     createdAt: new Date().toISOString(),
     startedAt: null,
     finishedAt: null,
@@ -157,14 +160,25 @@ function makeQueueItem(text, extra = {}) {
 }
 
 function normalizeQueue(q) {
+  const executor = q.executor === 'antigravity' ? 'antigravity' : 'codex';
+  const isVirtualNew = Boolean(q.isVirtualNew);
+  const key = q.key;
+  const nativeCodexThreadId =
+    executor === 'codex' && !isVirtualNew && String(key || '').startsWith('codex:')
+      ? String(key).slice('codex:'.length).trim()
+      : '';
+
   return {
-    key: q.key,
-    executor: q.executor === 'antigravity' ? 'antigravity' : 'codex',
-    threadId: q.threadId || null,
-    isVirtualNew: Boolean(q.isVirtualNew),
+    key,
+    executor,
+    // Discovered Codex queues stay anchored to their native conversation key.
+    // Older versions could replace it with an auto-fork session ID.
+    threadId: nativeCodexThreadId || q.threadId || null,
+    isVirtualNew,
     title: q.title || '未命名对话',
     workDir: q.workDir || os.homedir(),
     rolloutPath: q.rolloutPath || '',
+    legacyThreadId: q.legacyThreadId || null,
     paused: Boolean(q.paused),
     continuousMode: Boolean(q.continuousMode),
     continuePrompt: (q.continuePrompt || '').trim(),
@@ -188,6 +202,7 @@ class Store {
     this.state = {
       version: 3,
       settings: defaultSettings(),
+      workdayPings: null,
       queues: {}, // key -> ConversationQueue
       inputHistory: [], // newest last, persisted for Up/Down arrow recall
     };
@@ -223,20 +238,52 @@ class Store {
       };
 
       const queues = {};
+      let mutated = 'autoForkOnWriterConflict' in mergedSettings;
+      delete mergedSettings.autoForkOnWriterConflict;
       if (parsed.queues && typeof parsed.queues === 'object') {
         for (const [k, v] of Object.entries(parsed.queues)) {
-          queues[k] = normalizeQueue({ ...v, key: k });
+          const queue = normalizeQueue({ ...v, key: k });
+          queues[k] = queue;
+          if (queue.threadId === (v.threadId || null)) continue;
+          mutated = true;
+          if (!v.threadId) continue;
+          queue.legacyThreadId = v.threadId;
+          queue.rolloutPath = '';
+          for (const item of queue.items) {
+            if (item.status !== 'done' && (item.status === 'running' || item.wasInterrupted)) {
+              // The old CLI may still own the fork. Never replay that turn on the parent.
+              queue.paused = true;
+              item.status = 'queued';
+              item.wasInterrupted = false;
+              item.nextRetryAt = null;
+              item.lastSummary = '';
+              item.lastProgress = '';
+              item.progressAt = null;
+              item.progressTurnId = null;
+              item.stopState = null;
+              item.turnId = null;
+              item.turnAccepted = false;
+              item.transport = null;
+              item.lastError = '旧版曾在分支执行。请查看旧分支，恢复后将向原对话发送本条指令。';
+            }
+          }
         }
       }
 
-      // Crash recovery: move any item stuck in "running" back to waiting_quota (preserving interrupted flag)
-      let mutated = false;
+      // A desktop turn may still be executing after the scheduler exits.
       for (const q of Object.values(queues)) {
         for (const item of q.items) {
           if (item.status === 'running') {
             item.status = 'queued';
-            item.wasInterrupted = Boolean(q.threadId);
-            item.lastError = '上次程序退出时该指令未执行完，已自动恢复到队首';
+            item.stopState = null;
+            if (q.executor === 'codex') {
+              q.paused = true;
+              item.wasInterrupted = Boolean(item.turnAccepted);
+              item.lastError = '上次退出时任务仍在执行，请核对原对话后恢复。';
+            } else {
+              item.wasInterrupted = Boolean(q.threadId);
+              item.lastError = '上次退出时任务仍在执行，已恢复到队首';
+            }
             item.nextRetryAt = null;
             mutated = true;
           }
@@ -246,6 +293,7 @@ class Store {
       this.state = {
         version: 3,
         settings: mergedSettings,
+        workdayPings: parsed.workdayPings || null,
         queues,
         inputHistory: Array.isArray(parsed.inputHistory) ? parsed.inputHistory.slice(-100) : [],
       };
@@ -263,6 +311,16 @@ class Store {
     const tmp = `${this.stateFile}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), 'utf8');
     fs.renameSync(tmp, this.stateFile);
+  }
+
+  getWorkdayPings() {
+    return structuredClone(this.state.workdayPings);
+  }
+
+  saveWorkdayPings(dayState) {
+    if (JSON.stringify(this.state.workdayPings) === JSON.stringify(dayState)) return;
+    this.state.workdayPings = structuredClone(dayState);
+    this.save();
   }
 
   getSettings() {
@@ -316,8 +374,9 @@ class Store {
       if (meta.rolloutPath) existing.rolloutPath = meta.rolloutPath;
       if (meta.threadId && !existing.threadId) existing.threadId = meta.threadId;
       existing.updatedAt = new Date().toISOString();
+      this.state.queues[meta.key] = normalizeQueue(existing);
       this.save();
-      return normalizeQueue(existing);
+      return normalizeQueue(this.state.queues[meta.key]);
     }
     const created = normalizeQueue({
       key: meta.key,

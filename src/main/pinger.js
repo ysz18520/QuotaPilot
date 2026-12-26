@@ -1,7 +1,8 @@
 const { spawn } = require('child_process');
 const http = require('http');
 const https = require('https');
-const { parseTimeHM, atLocalDayMinutes } = require('./modes');
+const { randomUUID } = require('crypto');
+const { parseTimeHM, atLocalDayMinutes, findNextWorkStart, fiveHourWindow, FIVE_HOURS_MS } = require('./modes');
 
 function runMagpieCmd(magpiePath, args, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
@@ -11,7 +12,6 @@ function runMagpieCmd(magpiePath, args, timeoutMs = 15000) {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
-    let stderr = '';
     let settled = false;
     const timer = setTimeout(() => {
       if (settled) return;
@@ -23,7 +23,7 @@ function runMagpieCmd(magpiePath, args, timeoutMs = 15000) {
     }, timeoutMs);
 
     child.stdout.on('data', (c) => (stdout += c.toString('utf8')));
-    child.stderr.on('data', (c) => (stderr += c.toString('utf8')));
+    child.stderr.resume();
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
@@ -34,7 +34,7 @@ function runMagpieCmd(magpiePath, args, timeoutMs = 15000) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (code !== 0) reject(new Error((stderr || stdout).trim() || `exit ${code}`));
+      if (code !== 0) reject(new Error(`Magpie ${args[0]} 调用失败，退出码 ${code}`));
       else resolve(stdout);
     });
   });
@@ -44,9 +44,13 @@ function parseJsonObjectFromOutput(text) {
   const start = text.indexOf('{');
   const end = text.lastIndexOf('}');
   if (start === -1 || end === -1 || end <= start) {
-    throw new Error(`未解析到有效 JSON: ${text.slice(0, 160)}`);
+    throw new Error('Magpie 返回了无效的网关信息');
   }
-  return JSON.parse(text.slice(start, end + 1));
+  try {
+    return JSON.parse(text.slice(start, end + 1));
+  } catch {
+    throw new Error('Magpie 网关信息解析失败');
+  }
 }
 
 function httpPostJson(urlStr, headers, bodyObj, timeoutMs = 45000) {
@@ -102,12 +106,12 @@ async function getMagpieCodexModel(magpiePath, settings) {
       ? settings.defaultCodexModel
       : `codex/${settings.defaultCodexModel}`;
   }
-  try {
-    const out = await runMagpieCmd(magpiePath, ['codex', 'model'], 8000);
-    const m = out.trim().split(/\s+/)[0];
-    if (m && m.length > 2) return m.includes('/') ? m : `codex/${m}`;
-  } catch (_) {}
-  return 'codex/gpt-6.3-astra';
+  const out = await runMagpieCmd(magpiePath, ['codex', 'model'], 8000);
+  // Magpie may print "Codex model codex/<model>" instead of a bare model ID.
+  const model = out.trim().match(/(?:^|\s)(codex\/[\w.-]+)(?=\s|$)/i)?.[1];
+  if (model) return model;
+  if (/^[\w.-]+$/.test(out.trim())) return 'codex/' + out.trim();
+  throw new Error('无法读取 Magpie 的 Codex 模型');
 }
 
 /**
@@ -128,7 +132,7 @@ async function pingSinglePaidAccount(settings, account, promptText) {
       '--ttl',
       '2m',
       '--name',
-      `qp-ping-${Date.now().toString(36)}`,
+      `qp-ping-${randomUUID().slice(0, 12)}`,
       '--accounts',
       account.pin,
       '--json',
@@ -170,9 +174,13 @@ async function pingSinglePaidAccount(settings, account, promptText) {
     }
 
     if (res.status >= 200 && res.status < 300) {
+      if (res.body.trim().startsWith('{')) {
+        const response = parseJsonObjectFromOutput(res.body);
+        if (response.error || response.status === 'failed') throw new Error('网关返回打点失败');
+      }
       return { ok: true, model, status: res.status };
     }
-    throw new Error(`HTTP ${res.status}: ${res.body.slice(0, 220)}`);
+    throw new Error(`打点请求失败，HTTP ${res.status}`);
   } finally {
     // 3) Always remove the ephemeral key immediately so Magpie stays clean
     if (issued.id) {
@@ -188,18 +196,84 @@ function localDateKey(d = new Date()) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-class WorkdayPinger {
-  constructor(scheduler) {
-    this.scheduler = scheduler;
-    this.busy = false;
-    // Today's per-pin state: { dateKey, accounts: { [pin]: { user, round1At, round1Status, round2TargetAt, round2At, round2Status, lastError } } }
-    this.dayState = { dateKey: localDateKey(), accounts: {} };
-    this.history = [];
+function workdaySchedule(settings, now) {
+  const wd = settings.workdayMode || {};
+  const days = new Set((wd.workDays || [1, 2, 3, 4, 5]).map(Number));
+  const begin = parseTimeHM(wd.pingStartTime || wd.workStart, 600);
+  const end = atLocalDayMinutes(now, 0, parseTimeHM(wd.offWork, 1080));
+  const enabled = settings.operatingMode === 'workday' && wd.autoPingEnabled !== false;
+  return {
+    enabled,
+    days,
+    begin,
+    end,
+    active: enabled && days.has(now.getDay()) && now >= atLocalDayMinutes(now, 0, begin) && now < end,
+    delay: Math.max(1, Number(wd.pingAfterResetMinutes) || 1) * 60000,
+    secondRound: wd.pingSecondRound !== false,
+  };
+}
+
+function pingAccounts(snapshot) {
+  if (!snapshot || snapshot.error) return [];
+  return (snapshot.codex?.accounts || []).filter((account) =>
+    account.pin && account.hasAccountPin !== false && !account.isFree && !account.isExpired &&
+    !account.ignored && !account.isDisabledByUser && fiveHourWindow(account)
+  );
+}
+
+function setSecondRound(record, resetMs, schedule) {
+  record.firstResetMs = resetMs;
+  const target = resetMs + schedule.delay;
+  record.round2TargetAt = schedule.secondRound && target < schedule.end ? new Date(target).toISOString() : null;
+}
+
+function nextRound(record, account, schedule, now, manual) {
+  const window = fiveHourWindow(account);
+  const resetMs = Date.parse(window.resetsAt);
+  const used = Number(window.used);
+  const canPing = used === 0 && account.available !== false && !account.weeklyReserved;
+  if (manual) return canPing ? (record.round1At ? 2 : 1) : 0;
+
+  if (!record.round1At) {
+    if (used > 0 && resetMs > now) {
+      record.round1At = new Date(now).toISOString();
+      record.round1Status = 'active';
+      record.lastError = null;
+      setSecondRound(record, resetMs, schedule);
+    } else if (canPing) return 1;
+    return 0;
   }
 
-  ensureToday() {
-    const today = localDateKey();
-    if (this.dayState.dateKey !== today) {
+  if (!schedule.secondRound || record.round2At) return 0;
+  // A zero-usage window may report a moving "now + 5h" estimate. Keep the
+  // first target across these updates and restarts until Magpie sees usage.
+  let firstReset = record.firstResetMs || Date.parse(record.round1At) + FIVE_HOURS_MS;
+  if (used > 0 && resetMs > now) {
+    if (now >= firstReset - 60000 && resetMs > firstReset + 3600000) {
+      record.round2Status = 'active';
+      record.round2At = new Date(now).toISOString();
+      record.lastError = null;
+      return 0;
+    }
+    firstReset = resetMs;
+  }
+  setSecondRound(record, firstReset, schedule);
+  return canPing && record.round2TargetAt && now >= Date.parse(record.round2TargetAt) ? 2 : 0;
+}
+
+class WorkdayPinger {
+  constructor(scheduler, sendPing = pingSinglePaidAccount) {
+    this.scheduler = scheduler;
+    this.sendPing = sendPing;
+    this.busy = false;
+    this.dayState = scheduler.store.getWorkdayPings();
+    this.history = [];
+    this.ensureToday();
+  }
+
+  ensureToday(now = new Date()) {
+    const today = localDateKey(now);
+    if (this.dayState?.dateKey !== today || !this.dayState.accounts) {
       this.dayState = { dateKey: today, accounts: {} };
     }
   }
@@ -220,212 +294,80 @@ class WorkdayPinger {
   }
 
   getNextPingWakeMs(settings, quotaSnapshot, nowMs = Date.now()) {
-    if (settings.operatingMode !== 'workday') return null;
-    const wd = settings.workdayMode || {};
-    if (!wd.autoPingEnabled) return null;
-
-    this.ensureToday();
     const now = new Date(nowMs);
-    const workDays = new Set(Array.isArray(wd.workDays) ? wd.workDays.map(Number) : [1, 2, 3, 4, 5]);
-    const pingStartMin = parseTimeHM(wd.pingStartTime || wd.workStart, 10 * 60);
-    const pingMaxMin = parseTimeHM(wd.offWork, 18 * 60);
-    const afterResetMs = Math.max(1, Number(wd.pingAfterResetMinutes) || 1) * 60 * 1000;
+    const schedule = workdaySchedule(settings, now);
+    if (!schedule.enabled) return null;
+    this.ensureToday(now);
+    let next = findNextWorkStart(now, schedule.days, schedule.begin);
+    if (!schedule.active || !schedule.secondRound) return next;
 
-    const candidates = [];
-
-    // Next Round 1 ping time
-    if (workDays.has(now.getDay())) {
-      const todayR1 = atLocalDayMinutes(now, 0, pingStartMin);
-      if (todayR1 > nowMs) candidates.push(todayR1 + 2000);
-
-      // Next Round 2 ping times for each enabled paid account
-      const maxTodayMs = atLocalDayMinutes(now, 0, pingMaxMin);
-      const paid = (quotaSnapshot?.codex?.accounts || []).filter((a) => !a.ignored && !a.isExpired);
-      for (const acc of paid) {
-        const rec = this.dayState.accounts[acc.pin];
-        if (rec && rec.round2Status === 'done') continue;
-        const w5 = (acc.windows || []).find((w) => /5\s*hour/i.test(String(w.name || '')));
-        if (w5 && Number(w5.used) > 0 && w5.resetsAt) {
-          const resetMs = Date.parse(w5.resetsAt);
-          if (Number.isFinite(resetMs)) {
-            const targetR2 = resetMs + afterResetMs;
-            if (targetR2 > nowMs && targetR2 <= maxTodayMs) {
-              candidates.push(targetR2 + 2000);
-            }
-          }
-        }
-      }
+    for (const account of pingAccounts(quotaSnapshot)) {
+      const record = this.dayState.accounts[account.pin];
+      const target = Date.parse(record?.round2TargetAt);
+      if (!record?.round2At && target > nowMs && target < schedule.end && (!next || target < next)) next = target;
     }
-
-    return candidates.length > 0 ? Math.min(...candidates) : null;
+    return next;
   }
 
   async checkAndPing({ manual = false } = {}) {
     if (this.busy) return { ok: false, error: '正在执行自动打点，请稍候' };
     const settings = this.scheduler.store.getSettings();
-    const wd = settings.workdayMode || {};
+    if (!manual && !workdaySchedule(settings, new Date()).active) return { ok: true, pinged: 0 };
 
-    if (!manual && (settings.operatingMode !== 'workday' || !wd.autoPingEnabled)) {
-      return { ok: true, pinged: 0 };
-    }
-
-    this.ensureToday();
-    const now = new Date();
-    const nowMs = now.getTime();
-    const workDays = new Set(Array.isArray(wd.workDays) ? wd.workDays.map(Number) : [1, 2, 3, 4, 5]);
-    const pingStartMin = parseTimeHM(wd.pingStartTime || wd.workStart, 10 * 60);
-    const pingMaxMin = parseTimeHM(wd.offWork, 18 * 60);
-    const afterResetMs = Math.max(1, Number(wd.pingAfterResetMinutes) || 1) * 60 * 1000;
-
-    const todayR1Ms = atLocalDayMinutes(now, 0, pingStartMin);
-    const todayMaxMs = atLocalDayMinutes(now, 0, pingMaxMin);
-
-    if (!manual) {
-      if (!workDays.has(now.getDay())) return { ok: true, pinged: 0 };
-      if (nowMs < todayR1Ms || nowMs > todayMaxMs) return { ok: true, pinged: 0 };
-    }
-
-    const snap = await this.scheduler.refreshQuota(manual);
-    const paidAccounts = (snap?.codex?.accounts || []).filter((a) => !a.ignored && !a.isExpired);
-    if (paidAccounts.length === 0) return { ok: true, pinged: 0 };
-
-    const toPing = [];
-
-    for (const acc of paidAccounts) {
-      if (!this.dayState.accounts[acc.pin]) {
-        this.dayState.accounts[acc.pin] = {
-          user: acc.user,
-          round1At: null,
-          round1Status: 'pending',
-          round2TargetAt: null,
-          round2At: null,
-          round2Status: 'pending',
-          lastError: null,
-          lastAttemptMs: 0,
-        };
-      }
-      const rec = this.dayState.accounts[acc.pin];
-      rec.user = acc.user;
-
-      const w5 = (acc.windows || []).find((w) => /5\s*hour/i.test(String(w.name || '')));
-      const used = w5 ? Number(w5.used) || 0 : 0;
-      const resetMs = w5?.resetsAt ? Date.parse(w5.resetsAt) : NaN;
-
-      // Retry backoff (avoid spamming if a ping errored < 2 min ago)
-      if (!manual && rec.lastAttemptMs && nowMs - rec.lastAttemptMs < 120000) {
-        continue;
-      }
-
-      if (manual) {
-        if (used === 0) {
-          toPing.push({ acc, round: rec.round1Status === 'done' ? 2 : 1 });
-        }
-        continue;
-      }
-
-      // Round 1 (at workStart e.g. 10:00)
-      if (rec.round1Status !== 'done') {
-        if (used > 0) {
-          // Already active (user started working on this account already)
-          rec.round1Status = 'done';
-          rec.round1At = new Date(nowMs).toISOString();
-          if (Number.isFinite(resetMs) && resetMs + afterResetMs <= todayMaxMs) {
-            rec.round2TargetAt = new Date(resetMs + afterResetMs).toISOString();
-          }
-        } else {
-          toPing.push({ acc, round: 1 });
-        }
-        continue;
-      }
-
-      // Round 2 (at resetsAt + 1 min e.g. 15:01, if enabled and before offWork)
-      if (wd.pingSecondRound !== false && rec.round2Status !== 'done') {
-        // Keep round2TargetAt synced to the real Magpie resetsAt!
-        if (used > 0 && Number.isFinite(resetMs)) {
-          const targetMs = resetMs + afterResetMs;
-          if (targetMs <= todayMaxMs) {
-            rec.round2TargetAt = new Date(targetMs).toISOString();
-          }
-        }
-
-        const targetMs = rec.round2TargetAt ? Date.parse(rec.round2TargetAt) : NaN;
-        if (Number.isFinite(targetMs) && nowMs >= targetMs && nowMs <= todayMaxMs) {
-          if (used === 0) {
-            toPing.push({ acc, round: 2 });
-          } else if (Number.isFinite(resetMs) && resetMs > targetMs + 60 * 60 * 1000) {
-            // Window already rolled over to a brand new 5h cycle (user already sent a message!)
-            rec.round2Status = 'done';
-            rec.round2At = new Date(nowMs).toISOString();
-          }
-        }
-      }
-    }
-
-    if (toPing.length === 0) {
-      this.scheduler.emitState();
-      return { ok: true, pinged: 0 };
-    }
-
+    // Claim the check before awaiting quota. The timer and a manual refresh can coincide.
     this.busy = true;
-    this.scheduler.emitState();
-
-    let pingedCount = 0;
-    const promptText = wd.pingPrompt || '你好';
-
     try {
-      for (const { acc, round } of toPing) {
-        const rec = this.dayState.accounts[acc.pin];
-        rec.lastAttemptMs = Date.now();
-        try {
-          this.addHistory('info', `[第 ${round} 轮打点] 正在向 ${acc.user} 发送「${promptText}」触发 5h 计时...`);
-          await pingSinglePaidAccount(settings, acc, promptText);
-          pingedCount++;
-          const tsIso = new Date().toISOString();
-          if (round === 1) {
-            rec.round1Status = 'done';
-            rec.round1At = tsIso;
-          } else {
-            rec.round2Status = 'done';
-            rec.round2At = tsIso;
-          }
-          rec.lastError = null;
-          this.addHistory('success', `[第 ${round} 轮打点成功] ${acc.user} 已激活 5h 窗口`);
-        } catch (err) {
-          rec.lastError = err.message;
-          this.addHistory('error', `[第 ${round} 轮打点失败] ${acc.user}: ${err.message}`);
-        }
+      const snapshot = await this.scheduler.refreshQuota(manual);
+      const current = this.scheduler.store.getSettings();
+      const now = new Date();
+      const schedule = workdaySchedule(current, now);
+      if (!manual && !schedule.active) return { ok: true, pinged: 0 };
+      if (snapshot?.error) return { ok: false, error: 'Magpie 暂时无法读取额度' };
+      this.ensureToday(now);
+      const accounts = this.dayState.accounts;
+      const toPing = [];
+      for (const account of pingAccounts(snapshot)) {
+        if (current.disabledPins?.includes(account.pin)) continue;
+        const record = accounts[account.pin] ||= {};
+        const round = nextRound(record, account, schedule, now.getTime(), manual);
+        if (!round || (!manual && now - record.lastAttemptMs < 120000)) continue;
+        record.lastAttemptMs = now.getTime();
+        toPing.push({ account, record, round });
       }
+      this.scheduler.store.saveWorkdayPings(this.dayState);
+      if (!toPing.length) return { ok: true, pinged: 0 };
+
+      this.scheduler.emitState();
+      const prompt = current.workdayMode?.pingPrompt || '你好';
+      let pinged = 0;
+      await Promise.all(toPing.map(async ({ account, record, round }) => {
+        try {
+          this.addHistory('info', `第 ${round} 轮 · 正在向 ${account.user} 发送「${prompt}」`);
+          await this.sendPing(current, account, prompt);
+          const sent = Date.now();
+          record['round' + round + 'Status'] = 'done';
+          record['round' + round + 'At'] = new Date(sent).toISOString();
+          if (round === 1) setSecondRound(record, sent + FIVE_HOURS_MS, schedule);
+          record.lastError = null;
+          pinged++;
+          this.addHistory('success', `第 ${round} 轮 · ${account.user} 已发送`);
+        } catch (err) {
+          record.lastError = err.message;
+          this.addHistory('error', `第 ${round} 轮 · ${account.user} 打点失败，${err.message}`);
+        }
+        this.scheduler.store.saveWorkdayPings(this.dayState);
+      }));
+
+      if (pinged) this.scheduler.emit('notify', {
+        title: '工作日打点',
+        body: `已向 ${pinged} 个付费账号发送「${prompt}」`,
+      });
+      return { ok: pinged > 0, pinged, error: pinged ? null : '打点失败，请查看打点记录' };
     } finally {
       this.busy = false;
+      this.scheduler.updatePrecisionWakeFromState();
+      this.scheduler.emitState();
     }
-
-    // Refresh Magpie quota ~4 seconds later so we immediately capture the newly stamped resetsAt (e.g. 15:01)
-    if (pingedCount > 0) {
-      this.scheduler.emit('notify', {
-        title: `工作日自动打点完成（${pingedCount} 个账号）`,
-        body: `已向未计时付费账号发送「${promptText}」，正在同步下一轮 5h 刷新时间。`,
-      });
-      setTimeout(async () => {
-        const refreshed = await this.scheduler.refreshQuota(true);
-        const paid = (refreshed?.codex?.accounts || []).filter((a) => !a.ignored && !a.isExpired);
-        for (const acc of paid) {
-          const rec = this.dayState.accounts[acc.pin];
-          if (!rec || rec.round2Status === 'done') continue;
-          const w5 = (acc.windows || []).find((w) => /5\s*hour/i.test(String(w.name || '')));
-          if (w5 && Number(w5.used) > 0 && w5.resetsAt) {
-            const resetMs = Date.parse(w5.resetsAt);
-            if (Number.isFinite(resetMs) && resetMs + afterResetMs <= todayMaxMs) {
-              rec.round2TargetAt = new Date(resetMs + afterResetMs).toISOString();
-            }
-          }
-        }
-        this.scheduler.updatePrecisionWakeFromState();
-        this.scheduler.emitState();
-      }, 4500);
-    }
-
-    this.scheduler.emitState();
-    return { ok: true, pinged: pingedCount };
   }
 }
 

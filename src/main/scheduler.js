@@ -17,6 +17,7 @@ class Scheduler extends EventEmitter {
     this.quotaSnapshot = null;
     this.agyUsage = null;
     this.quotaLoading = false;
+    this.quotaRequest = null;
     this.binaries = { magpie: false, codex: false, agy: false };
 
     this.codexConversations = [];
@@ -30,6 +31,7 @@ class Scheduler extends EventEmitter {
 
     this.pollTimer = null;
     this.guardrailTimer = null;
+    this.boundaryTimer = null;
     this.convRefreshTimer = null;
     this.wakeTimer = null;
     this.started = false;
@@ -53,9 +55,11 @@ class Scheduler extends EventEmitter {
     if (this.started) return;
     this.started = true;
     this.refreshBinaries();
-    await Promise.all([this.refreshConversations(), this.refreshQuota(true)]);
+    this.enforceModeGuardrailsNow();
     this.scheduleLoop();
     this.startGuardrailWatcher();
+    await Promise.all([this.refreshConversations(), this.refreshQuota(true)]);
+    if (!this.started) return;
     this.convRefreshTimer = setInterval(() => this.refreshConversations(), 10000);
     await this.pinger.checkAndPing({ manual: false });
     await this.tick();
@@ -65,6 +69,7 @@ class Scheduler extends EventEmitter {
     this.started = false;
     if (this.pollTimer) clearInterval(this.pollTimer);
     if (this.guardrailTimer) clearInterval(this.guardrailTimer);
+    clearTimeout(this.boundaryTimer);
     if (this.convRefreshTimer) clearInterval(this.convRefreshTimer);
     if (this.wakeTimer) clearTimeout(this.wakeTimer);
     this.pollTimer = this.guardrailTimer = this.convRefreshTimer = this.wakeTimer = null;
@@ -102,6 +107,7 @@ class Scheduler extends EventEmitter {
   }
 
   scheduleLoop() {
+    this.scheduleModeBoundary();
     if (this.pollTimer) clearInterval(this.pollTimer);
     const s = this.store.getSettings();
     // In Turbo Drain mode poll faster (25s) so quota recovery is caught immediately
@@ -122,85 +128,71 @@ class Scheduler extends EventEmitter {
     }, 5000);
   }
 
+  scheduleModeBoundary() {
+    clearTimeout(this.boundaryTimer);
+    if (!this.started) return;
+    const { nextTransitionMs } = this.getModeStatus();
+    if (!nextTransitionMs) return;
+    // A quota refresh or a scheduled ping can still be in flight at the cutoff.
+    const delay = Math.max(0, Math.min(nextTransitionMs - Date.now(), 86400000));
+    this.boundaryTimer = setTimeout(async () => {
+      this.enforceModeGuardrailsNow();
+      this.scheduleModeBoundary();
+      await this.refreshQuota(true);
+      await this.pinger.checkAndPing();
+      await this.tick();
+    }, delay);
+  }
+
   enforceModeGuardrailsNow() {
     const modeStatus = this.getModeStatus();
+    if (!modeStatus.blocked) return false;
 
-    // Auto-exit Turbo Drain mode the exact moment cutoff time passes!
-    if (modeStatus.mode === 'drain' && modeStatus.drainExpired) {
-      const s = this.store.getSettings();
-      const afterAction = s.drainMode?.afterAction || 'workday';
-      let stoppedCount = 0;
-
-      for (const run of this.activeRuns.values()) {
-        if (run.stoppingForGuardrail) continue;
-        run.stoppingForGuardrail = true;
-        run.targetStatus = 'waiting_window';
-        run.stopReason = modeStatus.reason;
-        this.log(run.queueKey, 'warn', `[疯狂榨干模式到期] ${modeStatus.reason} — 立即终止任务并保住新重置额度`);
-        run.handle.cancel();
-        stoppedCount++;
+    if (modeStatus.drainExpired) {
+      const settings = this.store.getSettings();
+      const stopped = this.activeRuns.size;
+      // Freeze all unfinished work before changing modes. A weekend or an
+      // evening cutoff can otherwise become immediately dispatchable again.
+      for (const queue of Object.values(this.store.getAllQueues())) {
+        if (queue.continuousMode || queue.items.some((item) => item.status !== 'done')) {
+          this.cancelQueueRun(queue.key, 'queued', { reason: modeStatus.reason });
+        }
       }
-
-      if (afterAction === 'pause') {
-        this.store.updateSettings({
-          operatingMode: 'workday',
-          schedulerEnabled: false,
-          drainMode: { ...s.drainMode, cutoffAt: null },
-        });
-      } else {
-        this.store.updateSettings({
-          operatingMode: 'workday',
-          drainMode: { ...s.drainMode, cutoffAt: null },
-        });
-      }
-
-      this.scheduleLoop();
+      this.store.updateSettings({
+        operatingMode: 'workday',
+        schedulerEnabled: settings.drainMode?.afterAction === 'pause' ? false : settings.schedulerEnabled,
+        drainMode: { ...settings.drainMode, cutoffAt: null },
+      });
+      if (this.started) this.scheduleLoop();
       this.emit('notify', {
-        title: '疯狂榨干模式已准时结束',
-        body: `已到达截止时间，停止 ${stoppedCount} 条任务并自动切回${afterAction === 'pause' ? '暂停状态' : '工作日模式'}，为您保住新重置额度！`,
+        title: '疯狂榨干模式已结束',
+        body: `已请求停止 ${stopped} 条指令并切回工作日模式，剩余队列已暂停。`,
       });
       this.emitState();
       return true;
     }
 
-    if (!modeStatus.blocked) return false;
-
-    if (modeStatus.forceKillOnStop && this.activeRuns.size > 0) {
-      let stoppedCount = 0;
-      for (const run of this.activeRuns.values()) {
-        if (run.stoppingForGuardrail) continue;
-        run.stoppingForGuardrail = true;
-        run.targetStatus = 'waiting_window';
-        run.stopReason = modeStatus.reason;
-        this.log(run.queueKey, 'warn', `[保护机制触发] ${modeStatus.reason} — 已立即停止当前指令并退回队首`);
-        run.handle.cancel();
-        stoppedCount++;
+    const toStop = [...this.activeRuns.values()].filter((run) => !run.stopStatus);
+    if (modeStatus.forceKillOnStop && toStop.length) {
+      for (const run of toStop) {
+        this.cancelQueueRun(run.queueKey, 'waiting_window', { pauseQueue: false, reason: modeStatus.reason });
       }
-      if (stoppedCount > 0) {
-        this.emit('notify', {
-          title: '工作额度保护已触发',
-          body: `${modeStatus.reason}（已自动停止 ${stoppedCount} 条正在执行的指令）`,
-        });
-      }
+      this.emit('notify', { title: '工作额度保护已触发', body: modeStatus.reason });
     }
     return true;
   }
 
   emergencyStopAll() {
     this.store.updateSettings({ schedulerEnabled: false });
-    let stoppedCount = 0;
+    const stoppedCount = this.activeRuns.size;
     for (const run of this.activeRuns.values()) {
-      run.targetStatus = 'queued';
-      run.stopReason = '用户点击一键急停，已退回队首并暂停调度';
-      this.log(run.queueKey, 'warn', '已触发一键急停，正在终止进程');
-      run.handle.cancel();
-      stoppedCount++;
+      this.cancelQueueRun(run.queueKey, 'queued', { pauseQueue: false });
     }
     this.emitState();
     return { stoppedCount };
   }
 
-  cancelQueueRun(queueKey, targetStatus = 'queued', { pauseQueue = true } = {}) {
+  cancelQueueRun(queueKey, targetStatus = 'queued', { pauseQueue = true, reason, retry = false } = {}) {
     const q = this.store.getQueue(queueKey);
     if (!q) return false;
 
@@ -210,17 +202,30 @@ class Scheduler extends EventEmitter {
 
     const run = this.activeRuns.get(q.executor);
     if (run && run.queueKey === queueKey) {
-      run.targetStatus = targetStatus;
-      run.stopReason = pauseQueue ? '已手动停止当前指令，队列已暂停' : '已手动停止当前指令';
-      const current = this.store.getQueue(queueKey);
-      const runningItem = current?.items.find((item) => item.id === run.itemId);
+      const runningItem = q.items.find((item) => item.id === run.itemId);
+      if (runningItem?.transport === 'desktop') {
+        // Retain the execution lock and the rollout watcher until the same turn ends.
+        if (run.stopStatus && !(retry && runningItem.stopState === 'unconfirmed')) return true;
+        run.stopStatus = targetStatus;
+        const message = '已暂停后续发送，正在确认 Codex 原对话是否停止…';
+        this.store.updateItem(queueKey, run.itemId, { stopState: 'pending', lastError: message });
+        this.log(queueKey, 'info', message);
+        this.emitState();
+        run.handle.cancel();
+        return true;
+      }
+      const stopReason = reason || (pauseQueue ? '已手动停止当前指令，队列已暂停' : '已手动停止当前指令');
       if (runningItem?.status === 'running') {
         this.store.updateItem(queueKey, run.itemId, {
           status: targetStatus,
-          lastError: run.stopReason,
+          wasInterrupted: q.executor === 'codex' ? Boolean(runningItem.turnAccepted || runningItem.wasInterrupted) : Boolean(q.threadId),
+          nextRetryAt: null,
+          lastError: stopReason,
         });
       }
+      this.activeRuns.delete(q.executor);
       run.handle.cancel();
+      this.log(queueKey, 'warn', stopReason);
       this.emitState();
       return true;
     }
@@ -235,7 +240,7 @@ class Scheduler extends EventEmitter {
       this.wakeTimer = null;
     }
     if (!targetMs || !Number.isFinite(targetMs)) return;
-    const delay = Math.max(1500, targetMs - Date.now());
+    const delay = Math.max(1, targetMs - Date.now());
     const safeDelay = Math.min(delay, 24 * 60 * 60 * 1000);
     this.wakeTimer = setTimeout(async () => {
       this.wakeTimer = null;
@@ -247,7 +252,7 @@ class Scheduler extends EventEmitter {
   }
 
   async refreshQuota(force = false) {
-    if (this.quotaLoading) return this.quotaSnapshot;
+    if (this.quotaRequest) return this.quotaRequest;
     const settings = this.store.getSettings();
     this.refreshBinaries();
 
@@ -256,6 +261,15 @@ class Scheduler extends EventEmitter {
       if (age < 15000) return this.quotaSnapshot;
     }
 
+    this.quotaRequest = this.loadQuota(settings);
+    try {
+      return await this.quotaRequest;
+    } finally {
+      this.quotaRequest = null;
+    }
+  }
+
+  async loadQuota(settings) {
     this.quotaLoading = true;
     this.emitState();
 
@@ -266,7 +280,6 @@ class Scheduler extends EventEmitter {
       ]);
       this.quotaSnapshot = magpieSnap;
       this.agyUsage = agySnap;
-      this.updatePrecisionWakeFromState();
     } catch (err) {
       this.agyUsage = await fetchAgyUsageDirect(settings).catch(() => this.agyUsage);
       if (this.quotaSnapshot) {
@@ -291,6 +304,8 @@ class Scheduler extends EventEmitter {
       }
     } finally {
       this.quotaLoading = false;
+      this.enforceModeGuardrailsNow();
+      this.updatePrecisionWakeFromState();
       this.emitState();
     }
 
@@ -304,12 +319,10 @@ class Scheduler extends EventEmitter {
     const now = Date.now();
     const candidates = [];
 
-    if (modeStatus.nextTransitionMs && modeStatus.nextTransitionMs > now) {
-      candidates.push(modeStatus.nextTransitionMs + 1000);
-    }
+    this.scheduleModeBoundary();
 
     const nextPingMs = this.pinger.getNextPingWakeMs(settings, this.quotaSnapshot, now);
-    if (nextPingMs && nextPingMs > now) {
+    if (nextPingMs && nextPingMs > now && nextPingMs !== modeStatus.nextTransitionMs) {
       candidates.push(nextPingMs);
     }
 
@@ -337,7 +350,8 @@ class Scheduler extends EventEmitter {
     const head = queue.items.find((i) => i.status !== 'done');
     if (head) {
       if (head.status === 'failed' || head.status === 'running') return null;
-      if (head.nextRetryAt) {
+      const poolRecovered = head.status === 'waiting_quota' && head.waitingForPool && this.quotaSnapshot?.codex?.hasQuota;
+      if (head.nextRetryAt && head.status !== 'waiting_window' && !poolRecovered) {
         const ms = Date.parse(head.nextRetryAt);
         if (Number.isFinite(ms) && ms > Date.now()) return null;
       }
@@ -407,11 +421,19 @@ class Scheduler extends EventEmitter {
     if (!target) return;
 
     const { queue, item } = target;
+    // A stop, pause, edit or manual run can arrive during either asynchronous check.
+    const stillPending = () => {
+      const current = this.store.getQueue(queue.key);
+      const head = current?.items.find((entry) => entry.status !== 'done');
+      return this.store.getSettings().schedulerEnabled && !this.activeRuns.has(executor) &&
+        !current?.paused && head?.id === item.id && head.status === item.status &&
+        head.text === item.text && head.attemptCount === item.attemptCount;
+    };
     const modeStatus = this.getModeStatus();
 
     if (executor === 'codex') {
       const snap = await this.refreshQuota(false);
-      if (!snap || snap.error || !snap.codex) return;
+      if (!stillPending() || !snap || snap.error || !snap.codex) return;
 
       // Re-evaluate mode AFTER fresh quota snapshot (critical for Workday 5h smart pre-work check!)
       const freshMode = this.getModeStatus();
@@ -437,6 +459,7 @@ class Scheduler extends EventEmitter {
               : `所有付费 Codex 账号冷却中，等 ${snap.codex.nextResetAccount || '最早账号'} 恢复后自动发出`;
           this.store.updateItem(queue.key, item.id, {
             status: 'waiting_quota',
+            waitingForPool: true,
             nextRetryAt: wakeAt,
             lastError: reason,
           });
@@ -461,8 +484,10 @@ class Scheduler extends EventEmitter {
       }
     }
 
-    if (queue.threadId) {
-      const busy = await isConversationExternallyBusy(executor, queue.threadId, queue.rolloutPath);
+    const targetThreadId = queue.threadId;
+    if (targetThreadId) {
+      const busy = await isConversationExternallyBusy(executor, targetThreadId, queue.rolloutPath);
+      if (!stillPending()) return;
       if (busy) {
         const retryAt = new Date(Date.now() + 12000).toISOString();
         this.store.updateItem(queue.key, item.id, {
@@ -475,17 +500,22 @@ class Scheduler extends EventEmitter {
       }
     }
 
-    this.startItemRun(queue, item);
+    if (stillPending() && !this.getModeStatus().blocked) this.startItemRun(this.store.getQueue(queue.key), item);
   }
 
   runItemNow(queueKey, itemId) {
     const q = this.store.getQueue(queueKey);
     if (!q) return { ok: false, error: '对话队列不存在' };
+    const mode = this.getModeStatus();
+    if (mode.blocked) return { ok: false, error: mode.reason };
     if (this.activeRuns.has(q.executor)) {
       return { ok: false, error: `${q.executor === 'codex' ? 'Codex' : 'Antigravity'} 当前已有指令正在执行，请等它完成` };
     }
     const item = q.items.find((i) => i.id === itemId);
     if (!item) return { ok: false, error: '排队指令不存在' };
+    if (item !== q.items.find((entry) => entry.status !== 'done')) {
+      return { ok: false, error: '请先完成队首指令' };
+    }
 
     if (q.paused) this.store.updateQueue(queueKey, { paused: false });
     this.store.updateItem(queueKey, itemId, { status: 'queued', nextRetryAt: null, lastError: null });
@@ -494,24 +524,28 @@ class Scheduler extends EventEmitter {
     return { ok: true };
   }
 
-  startItemRun(queue, item, { useForkSession = false } = {}) {
+  startItemRun(queue, item) {
     const settings = this.store.getSettings();
-    const useResumeSession = Boolean(queue.threadId) && !useForkSession;
-    const promptText =
-      item.wasInterrupted && (useResumeSession || useForkSession)
-        ? settings.resumePrompt || '继续，额度已恢复，请接着完成上面未完成的工作。'
-        : item.text;
+    const useResumeSession = Boolean(queue.threadId);
+    const promptText = item.wasInterrupted && useResumeSession
+      ? settings.resumePrompt || '继续，额度已恢复，请接着完成上面未完成的工作。'
+      : item.text;
 
     const itemIdx = queue.items.findIndex((i) => i.id === item.id) + 1;
-    const turnLabel = useForkSession
-      ? `分叉续跑第 #${itemIdx} 条指令 · 保留完整上下文「${queue.title}」`
-      : item.wasInterrupted
-        ? `续跑第 #${itemIdx} 条指令 · 对话「${queue.title}」`
-        : `发送第 #${itemIdx} 条排队指令 · 对话「${queue.title}」`;
+    const turnLabel = `${item.wasInterrupted ? '续跑' : '发送'}第 #${itemIdx} 条指令 · 对话「${queue.title}」`;
 
     this.store.updateItem(queue.key, item.id, {
       status: 'running',
-      attemptCount: useForkSession ? item.attemptCount || 1 : (item.attemptCount || 0) + 1,
+      attemptCount: (item.attemptCount || 0) + 1,
+      turnAccepted: false,
+      waitingForPool: false,
+      stopState: null,
+      turnId: null,
+      lastProgress: item.wasInterrupted ? item.lastProgress || '' : '',
+      progressAt: item.wasInterrupted ? item.progressAt || null : null,
+      progressTurnId: item.wasInterrupted ? item.progressTurnId || null : null,
+      transport: queue.executor === 'codex' && !useResumeSession ? 'cli' : null,
+      lastSummary: '',
       startedAt: item.startedAt || new Date().toISOString(),
       nextRetryAt: null,
       lastError: null,
@@ -522,9 +556,6 @@ class Scheduler extends EventEmitter {
     const runRecord = {
       queueKey: queue.key,
       itemId: item.id,
-      targetStatus: 'queued',
-      stopReason: null,
-      stoppingForGuardrail: false,
       handle: null,
     };
 
@@ -532,7 +563,7 @@ class Scheduler extends EventEmitter {
       executor: queue.executor,
       workDir: queue.workDir,
       sessionId: queue.threadId,
-      rolloutPath: queue.rolloutPath,
+      title: queue.title,
       model: queue.model,
       reasoningEffort: queue.reasoningEffort,
       permissionMode: queue.permissionMode,
@@ -540,21 +571,57 @@ class Scheduler extends EventEmitter {
 
     const handle = executeTask({
       task: taskShim,
+      canSubmit: () => {
+        if (this.getModeStatus().blocked) this.enforceModeGuardrailsNow();
+        return this.activeRuns.get(queue.executor) === runRecord && !runRecord.stopStatus;
+      },
       settings,
       useResumeSession,
-      useForkSession,
       promptText,
       turnLabel,
       onLog: (level, text) => this.log(queue.key, level, text),
+      onTransport: (transport) => {
+        if (this.activeRuns.get(queue.executor) !== runRecord) return;
+        this.store.updateItem(queue.key, item.id, { transport });
+        this.emitState();
+      },
       onSessionId: (sid) => {
         const curQ = this.store.getQueue(queue.key);
-        if (curQ && (!curQ.threadId || useForkSession)) {
-          this.store.updateQueue(queue.key, { threadId: sid, ...(useForkSession ? { rolloutPath: '' } : {}) });
+        if (this.activeRuns.get(queue.executor) !== runRecord) return;
+        if (curQ && !curQ.threadId && sid) {
+          this.store.updateQueue(queue.key, { threadId: sid });
           this.emitState();
         }
       },
+      onAccepted: (turnId) => {
+        if (this.activeRuns.get(queue.executor) !== runRecord) return;
+        this.store.updateItem(queue.key, item.id, { turnAccepted: true, turnId: turnId || null });
+        this.emitState();
+      },
+      onProgress: (text, timestamp) => {
+        if (this.activeRuns.get(queue.executor) !== runRecord) return;
+        const current = this.store.getQueue(queue.key)?.items.find((entry) => entry.id === item.id);
+        if (!current?.turnAccepted || current.status !== 'running') return;
+        if (current.lastProgress === text && current.progressTurnId === current.turnId) return;
+        this.store.updateItem(queue.key, item.id, {
+          lastProgress: text,
+          progressAt: timestamp || new Date().toISOString(),
+          progressTurnId: current.turnId,
+        });
+        this.emitState();
+      },
+      onStopUnconfirmed: () => {
+        if (this.activeRuns.get(queue.executor) !== runRecord || !runRecord.stopStatus) return;
+        const message = '未收到中断回执，Codex 可能仍在运行。请重试停止或在原对话中停止。';
+        this.store.updateItem(queue.key, item.id, { stopState: 'unconfirmed', lastError: message });
+        this.log(queue.key, 'warn', message);
+        this.emit('notify', { title: 'Codex 停止待确认', body: message });
+        this.emitState();
+      },
       onAssistantMessage: (msg) => {
-        this.store.updateItem(queue.key, item.id, { lastSummary: msg.slice(-400) });
+        if (queue.executor !== 'codex' && this.activeRuns.get(queue.executor) === runRecord) {
+          this.store.updateItem(queue.key, item.id, { lastSummary: msg.slice(-400) });
+        }
       },
     });
 
@@ -562,7 +629,8 @@ class Scheduler extends EventEmitter {
     this.activeRuns.set(queue.executor, runRecord);
     this.emitState();
 
-    handle.promise.then(async (res) => {
+    handle.promise.catch((error) => ({ ok: false, lastError: error.message })).then(async (res) => {
+      if (this.activeRuns.get(queue.executor) !== runRecord) return;
       this.activeRuns.delete(queue.executor);
       const latestQ = this.store.getQueue(queue.key);
       const latestItem = latestQ?.items.find((i) => i.id === item.id);
@@ -571,41 +639,38 @@ class Scheduler extends EventEmitter {
         return;
       }
 
-      if (res.sessionId && (!latestQ.threadId || useForkSession)) {
-        this.store.updateQueue(queue.key, { threadId: res.sessionId, ...(useForkSession ? { rolloutPath: '' } : {}) });
+      if (latestItem.stopState) this.store.updateItem(queue.key, item.id, { stopState: null });
+      if (res.sessionId && !latestQ.threadId) {
+        this.store.updateQueue(queue.key, { threadId: res.sessionId });
       }
 
-      // Handle Codex Desktop active-writer lock seamlessly via official `codex exec fork`!
-      if (!res.ok && !res.cancelled && res.writerConflict && latestQ.executor === 'codex' && !useForkSession) {
-        const curSettings = this.store.getSettings();
-        if (curSettings.autoForkOnWriterConflict !== false) {
-          this.log(
-            queue.key,
-            'warn',
-            '检测到 Codex 桌面端正占用原对话写入锁，已自动通过 codex exec fork 保留完整上下文分叉续跑（新分支对话会直接出现在 Codex 侧边栏）'
-          );
-          this.emitState();
-          this.startItemRun(latestQ, latestItem, { useForkSession: true });
-          return;
-        }
+      if (res.writerConflict && queue.executor === 'codex') {
         this.store.updateItem(queue.key, item.id, {
-          status: 'failed',
-          lastError: '该对话正被 Codex 桌面端占用写入锁（请关闭 Codex 桌面端，或在右上角⚙开启「被占用时自动分叉续跑」）',
+          status: 'waiting_idle',
+          nextRetryAt: new Date(Date.now() + 15000).toISOString(),
+          lastError: '原对话正在被占用，稍后重试原对话。',
         });
-        this.log(queue.key, 'error', '原对话被 Codex 桌面端锁定，未开启自动分叉');
+        this.log(queue.key, 'warn', '等待原对话释放写入锁。');
+        this.updatePrecisionWakeFromState();
         this.emitState();
         return;
       }
 
-      if (res.cancelled) {
-        const finalStatus = runRecord.targetStatus || 'queued';
+      const wasInterrupted = queue.executor === 'codex'
+        ? Boolean(latestItem.turnAccepted || latestItem.wasInterrupted || res.accepted)
+        : Boolean(res.sessionId || latestQ.threadId);
+      if (res.cancelled || res.aborted) {
+        if (!runRecord.stopStatus) this.store.updateQueue(queue.key, { paused: true });
+        const reason = res.aborted ? 'Codex 已中断本轮，保留在队首。' : '已取消发送，保留在队首。';
         this.store.updateItem(queue.key, item.id, {
-          status: finalStatus,
-          wasInterrupted: Boolean(res.sessionId || latestQ.threadId),
-          lastError: runRecord.stopReason || '已停止，保留在队首等待下次继续',
+          status: runRecord.stopStatus || 'queued',
+          wasInterrupted,
+          lastError: reason,
+          nextRetryAt: null,
         });
-        this.log(queue.key, 'warn', runRecord.stopReason || '当前指令已停止');
+        this.log(queue.key, 'info', reason);
         this.emitState();
+        if (res.aborted) await this.refreshConversations();
         return;
       }
 
@@ -616,7 +681,12 @@ class Scheduler extends EventEmitter {
           finishedAt: new Date().toISOString(),
           lastError: null,
           lastSummary: res.lastMessage || latestItem.lastSummary,
+          lastProgress: '',
+          progressAt: null,
+          progressTurnId: null,
+          resultThreadId: latestQ.threadId || res.sessionId,
         });
+        this.emitState();
         if (latestItem.isAutoLoop) {
           this.store.updateQueue(queue.key, { autoRoundsDone: (latestQ.autoRoundsDone || 0) + 1 });
         }
@@ -624,6 +694,7 @@ class Scheduler extends EventEmitter {
         await this.refreshConversations();
 
         const refreshedQ = this.store.getQueue(queue.key);
+        if (!refreshedQ) return;
         const remainingQueued = refreshedQ.items.filter((i) => i.status !== 'done').length;
         if (remainingQueued === 0 && !refreshedQ.continuousMode) {
           this.emit('notify', {
@@ -634,11 +705,19 @@ class Scheduler extends EventEmitter {
       } else if (res.quotaExhausted) {
         const pauseCount = (latestItem.quotaPauseCount || 0) + 1;
         let wakeAt = null;
+        let waitingForPool = false;
         const modeStatus = this.getModeStatus();
         if (latestQ.executor === 'codex') {
+          this.store.updateItem(queue.key, item.id, {
+            status: 'waiting_quota',
+            wasInterrupted,
+            nextRetryAt: new Date(Date.now() + 30000).toISOString(),
+            lastError: '正在核对额度恢复时间',
+          });
           const fresh = await this.refreshQuota(true);
           const bufferMs = (modeStatus.effectiveResetBufferSeconds || 30) * 1000;
-          if (fresh?.codex && !fresh.codex.hasQuota && fresh.codex.nextResetMs) {
+          waitingForPool = Boolean(fresh?.codex && !fresh.codex.hasQuota);
+          if (waitingForPool && fresh.codex.nextResetMs) {
             wakeAt = new Date(Math.max(Date.now() + 15000, fresh.codex.nextResetMs + bufferMs)).toISOString();
           } else {
             wakeAt = new Date(Date.now() + 30 * 1000).toISOString();
@@ -648,10 +727,14 @@ class Scheduler extends EventEmitter {
           wakeAt = new Date(Date.now() + mins * 60 * 1000).toISOString();
         }
 
+        const current = this.store.getQueue(queue.key)?.items.find((entry) => entry.id === item.id);
+        const expectedStatus = latestQ.executor === 'codex' ? 'waiting_quota' : 'running';
+        if (current?.status !== expectedStatus || current.attemptCount !== latestItem.attemptCount) return;
         this.store.updateItem(queue.key, item.id, {
           status: 'waiting_quota',
-          wasInterrupted: Boolean(res.sessionId || latestQ.threadId),
+          wasInterrupted,
           quotaPauseCount: pauseCount,
+          waitingForPool,
           nextRetryAt: wakeAt,
           lastError: res.lastError || '额度耗尽，等待恢复后自动续跑当前指令（不会跳发下一条）',
         });
@@ -668,7 +751,7 @@ class Scheduler extends EventEmitter {
         this.store.updateItem(queue.key, item.id, {
           status: 'failed',
           lastError: res.lastError || `执行异常 (exit ${res.exitCode})`,
-          lastSummary: res.lastMessage || latestItem.lastSummary,
+          lastSummary: queue.executor === 'codex' ? '' : res.lastMessage || latestItem.lastSummary,
         });
         this.log(queue.key, 'error', `第 #${itemIdx} 条指令执行失败（已暂停后续发送）: ${res.lastError}`);
         this.emit('notify', {
@@ -678,7 +761,9 @@ class Scheduler extends EventEmitter {
       }
 
       this.emitState();
-      setTimeout(() => this.tick(), 2000);
+      setTimeout(() => {
+        if (this.started) this.tick();
+      }, 2000);
     });
   }
 

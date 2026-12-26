@@ -1,6 +1,10 @@
 const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
 const SAFETY_MARGIN_MS = 3 * 60 * 1000; // 3-minute safety buffer before workStart
 
+function fiveHourWindow(account) {
+  return account.windows?.find((window) => !window.aside && /^5\s*(?:h|hours?|小时)$/i.test(String(window.name).trim()));
+}
+
 function parseTimeHM(hm, fallbackMin) {
   const m = String(hm || '').match(/^(\d{1,2}):(\d{2})$/);
   if (!m) return fallbackMin;
@@ -69,32 +73,15 @@ function evaluateOperatingMode(settings, quotaSnapshot, nowMs = Date.now()) {
   if (mode === 'drain') {
     const drain = settings.drainMode || {};
     const cutoffMs = drain.cutoffAt ? Date.parse(drain.cutoffAt) : NaN;
-    if (!Number.isFinite(cutoffMs)) {
-      return {
-        mode: 'drain',
-        blocked: false,
-        drainExpired: false,
-        reasonKind: null,
-        reason: null,
-        bannerTone: 'drain',
-        bannerText: '疯狂榨干模式运行中（未设置截止时间 · 0% 保底全速消耗）',
-        forceKillOnStop: true,
-        nextTransitionMs: null,
-        nextTransitionAt: null,
-        effectiveWeeklyReserve: 0,
-        effectiveResetBufferSeconds: Math.min(15, Number(settings.resetBufferSeconds) || 15),
-      };
-    }
-
-    if (nowMs >= cutoffMs) {
+    if (!Number.isFinite(cutoffMs) || nowMs >= cutoffMs) {
       return {
         mode: 'drain',
         blocked: true,
         drainExpired: true,
         reasonKind: 'drain_cutoff',
-        reason: `疯狂榨干模式已到达截止时间 (${formatShortTime(cutoffMs)})，已自动停止任务并保护新重置额度`,
+        reason: '榨干已截止或截止时间无效，剩余队列已暂停。',
         bannerTone: 'blocked',
-        bannerText: `疯狂榨干模式已到达 ${formatShortTime(cutoffMs)} 截止时间`,
+        bannerText: '榨干已停止',
         forceKillOnStop: true,
         nextTransitionMs: null,
         nextTransitionAt: null,
@@ -110,9 +97,7 @@ function evaluateOperatingMode(settings, quotaSnapshot, nowMs = Date.now()) {
       reasonKind: null,
       reason: null,
       bannerTone: 'drain',
-      bannerText: `疯狂榨干模式运行中 · ${formatShortTime(cutoffMs)} 准时强制停止并切回${
-        drain.afterAction === 'pause' ? '暂停状态' : '工作日模式'
-      }`,
+      bannerText: `疯狂榨干中 · ${formatShortTime(cutoffMs)} 暂停剩余队列`,
       forceKillOnStop: true,
       nextTransitionMs: cutoffMs,
       nextTransitionAt: new Date(cutoffMs).toISOString(),
@@ -165,63 +150,49 @@ function evaluateOperatingMode(settings, quotaSnapshot, nowMs = Date.now()) {
 
       // Inside the 5-hour pre-work danger zone (e.g., 04:57 -> 10:00)!
       if (nowMs >= dangerZoneStartMs && nowMs < nextWorkStartMs) {
-        // Smart 5h-window inspection across all enabled paid accounts:
-        // Safe ONLY IF there is at least one active paid account AND NO available paid account
-        // is fresh (used===0, which would stamp a new 5h clock past 10:00!) or has resetsAt > safeDeadlineMs.
-        const paidAccounts = (quotaSnapshot?.codex?.accounts || []).filter((a) => !a.ignored && !a.isExpired);
-        const riskyAccounts = [];
-        const safeUsableAccounts = [];
-
-        for (const acc of paidAccounts) {
-          const w5 = (acc.windows || []).find((w) => /5\s*hour/i.test(String(w.name || '')));
-          if (!w5) continue;
-          const used = Number(w5.used) || 0;
-          const resetMs = w5.resetsAt ? Date.parse(w5.resetsAt) : NaN;
-
-          if (used === 0) {
-            // Fresh account! Starting it now (e.g. 06:00) would lock its reset to 11:00 > 10:00!
-            riskyAccounts.push({ user: acc.user, why: '未计时满血号，此时使用将延后重置至上班后' });
-          } else if (used < 100 && Number.isFinite(resetMs)) {
-            if (resetMs <= safeDeadlineMs) {
-              // Active window already started before 05:00 and resets BEFORE 10:00! Safe to use leftovers!
-              safeUsableAccounts.push({ user: acc.user, resetMs });
-            } else {
-              // Active window spills past 10:00 — preserve every remaining token!
-              riskyAccounts.push({ user: acc.user, why: `当前窗口 ${formatHM(resetMs)} 才重置（晚于上班时间）` });
-            }
+        // Magpie chooses the routing account. Stop before even an exhausted
+        // account resets and becomes eligible for rotation into a new window.
+        const paid = (quotaSnapshot?.codex?.accounts || []).filter((a) => !a.ignored && !a.isExpired && !a.isFree);
+        const stopBufferMs = Math.max(30000, Number(settings.resetBufferSeconds || 30) * 1000);
+        let stopAt = nextWorkStartMs;
+        let usable = false;
+        let unsafe = !paid.length || Boolean(quotaSnapshot?.error);
+        for (const account of paid) {
+          const window = fiveHourWindow(account);
+          const resetMs = Date.parse(window?.resetsAt);
+          const blockedUntil = Number(account.blockedUntilMs);
+          if (!account.available && blockedUntil > nowMs) {
+            stopAt = Math.min(stopAt, blockedUntil - stopBufferMs);
+            continue;
           }
+          if (!window || !Number.isFinite(resetMs) || resetMs <= nowMs ||
+              !(Number(window.used) > 0) || resetMs > safeDeadlineMs) {
+            unsafe = true;
+            break;
+          }
+          stopAt = Math.min(stopAt, resetMs - stopBufferMs);
+          if (Number(window.used) < 100 && account.available !== false) usable = true;
         }
 
-        // Because Magpie routes across available paid accounts, if ANY available account is risky (fresh or spills past 10:00),
-        // running Codex now could drain/start a protected account! Block to guarantee 10:00 full tokens!
-        if (paidAccounts.length === 0 || riskyAccounts.length > 0 || safeUsableAccounts.length === 0) {
-          const offWorkAfterStartMs = atLocalDayMinutes(new Date(nextWorkStartMs), 0, offWorkMin);
-          const whyDetail =
-            riskyAccounts.length > 0
-              ? `发现 ${riskyAccounts.length} 个账号若此时启动将影响 ${wd.workStart || '10:00'} 上班额度`
-              : `已进入上班前 5 小时控窗区（${formatHM(dangerZoneStartMs)}–${wd.workStart || '10:00'}），预留满血额度给上班`;
-
+        if (unsafe || !usable || stopAt <= nowMs) {
           return {
             mode: 'workday',
             blocked: true,
             inWorkHours: false,
             inPreWorkGuard: true,
             reasonKind: 'workday_prewindow',
-            reason: `工作日 5h 控窗保护：${whyDetail}，后台任务已暂停至下班 ${wd.offWork || '18:00'}`,
+            reason: '已进入上班前保护时段，暂停后台任务，预留工作额度。',
             bannerTone: 'workday_protected',
-            bannerText: `工作日控窗保护中（${formatHM(dangerZoneStartMs)}–${wd.workStart || '10:00'}）· 确保 ${wd.workStart || '10:00'} 上班满血 · ${riskyAccounts.length} 个号已锁定保护`,
+            bannerText: `工作日保护中 · 为 ${formatHM(nextWorkStartMs)} 预留额度`,
             forceKillOnStop: forceKill,
-            nextTransitionMs: offWorkAfterStartMs,
-            nextTransitionAt: new Date(offWorkAfterStartMs).toISOString(),
-            nextTransitionKind: 'off_work',
+            nextTransitionMs: nextWorkStartMs,
+            nextTransitionAt: new Date(nextWorkStartMs).toISOString(),
+            nextTransitionKind: 'work_start',
             effectiveWeeklyReserve: weeklyReserve,
             effectiveResetBufferSeconds: Number(settings.resetBufferSeconds) || 30,
           };
         }
 
-        // All currently usable accounts have active windows resetting BEFORE 10:00 (e.g. started at 04:30 -> resets at 09:30)!
-        // Safe to finish using those leftovers until the earliest one resets!
-        const earliestResetMs = Math.min(...safeUsableAccounts.map((a) => a.resetMs));
         return {
           mode: 'workday',
           blocked: false,
@@ -230,10 +201,10 @@ function evaluateOperatingMode(settings, quotaSnapshot, nowMs = Date.now()) {
           reasonKind: null,
           reason: null,
           bannerTone: 'workday_active',
-          bannerText: `工作日智能控窗 · 可安全用完 ${formatHM(earliestResetMs)} 前重置的余量（重置后立即锁定留给 ${wd.workStart || '10:00'} 上班）`,
+          bannerText: `工作日保护 · 仅用当前余量，${formatHM(stopAt)} 停止`,
           forceKillOnStop: forceKill,
-          nextTransitionMs: earliestResetMs,
-          nextTransitionAt: new Date(earliestResetMs).toISOString(),
+          nextTransitionMs: stopAt,
+          nextTransitionAt: new Date(stopAt).toISOString(),
           nextTransitionKind: 'prewindow_lock',
           effectiveWeeklyReserve: weeklyReserve,
           effectiveResetBufferSeconds: Number(settings.resetBufferSeconds) || 30,
@@ -249,7 +220,7 @@ function evaluateOperatingMode(settings, quotaSnapshot, nowMs = Date.now()) {
         reasonKind: null,
         reason: null,
         bannerTone: 'workday_active',
-        bannerText: `工作日模式 · 下班自由消化队列（${formatShortTime(dangerZoneStartMs)} 进入 5h 控窗保护，保证 ${wd.workStart || '10:00'} 满血）`,
+        bannerText: `工作日模式 · 下班自由消化队列（${formatShortTime(dangerZoneStartMs)} 进入 5h 控窗保护，为 ${wd.workStart || '10:00'} 预留额度）`,
         forceKillOnStop: forceKill,
         nextTransitionMs: dangerZoneStartMs,
         nextTransitionAt: new Date(dangerZoneStartMs).toISOString(),
@@ -312,6 +283,8 @@ function evaluateOperatingMode(settings, quotaSnapshot, nowMs = Date.now()) {
 }
 
 module.exports = {
+  fiveHourWindow,
+  findNextWorkStart,
   evaluateOperatingMode,
   parseTimeHM,
   atLocalDayMinutes,

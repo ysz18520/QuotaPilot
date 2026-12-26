@@ -446,6 +446,8 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
 .conv-head-title-row h2 { font-size: 15.5px; font-weight: 700; letter-spacing: -0.01em; }
 .conv-head-meta { margin-top: 3px; display: flex; gap: 12px; font-size: 11.5px; color: var(--muted); }
 .mono-path, .mono-num { font-family: var(--font-mono); font-size: 11px; }
+.mono-path { min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.mono-num { flex-shrink: 0; white-space: nowrap; }
 .conv-head-actions { display: flex; gap: 6px; flex-shrink: 0; }
 
 .badge { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 6px; }
@@ -461,6 +463,19 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
 
 .queue-scroll { flex: 1; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
 .queue-items { display: flex; flex-direction: column; gap: 9px; }
+.conclusion {
+  flex: none; padding: 10px 13px; background: #f5f8ff;
+  border: 1px solid #dbe6ff; border-radius: 10px; font-size: 13px;
+}
+.conclusion-head { display: flex; align-items: center; gap: 10px; margin-bottom: 5px; }
+.conclusion-head strong { color: var(--accent); font-weight: 600; }
+.progress { background: #f5fdf9; border-color: #c7eadc; }
+.progress .conclusion-head strong { color: #047857; }
+.q-status.pending, .q-status.unconfirmed { background: var(--wait-soft); color: #92400e; }
+button:disabled { opacity: .6; cursor: default; }
+.conclusion-head time { color: var(--muted); }
+.conclusion-head button { margin-left: auto; color: var(--accent); font-size: 12px; background: none; border: none; cursor: pointer; }
+.conclusion-text { color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; user-select: text; }
 .queue-empty-hint {
   border: 1px dashed var(--border-strong); border-radius: 10px;
   padding: 28px 18px; text-align: center; color: var(--subtle); font-size: 12.5px;
@@ -498,6 +513,8 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
 .done-drawer summary { display: flex; align-items: center; justify-content: space-between; cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted); }
 .done-list { margin-top: 8px; display: flex; flex-direction: column; gap: 5px; }
 .done-item { font-size: 12px; color: var(--muted); padding: 6px 9px; background: #fff; border: 1px solid #ebeff5; border-radius: 7px; display: flex; justify-content: space-between; gap: 10px; }
+.done-item > div { min-width: 0; overflow-wrap: anywhere; }
+.done-item .conclusion-text { margin-top: 5px; font-size: 13px; }
 
 .autoloop-bar {
   padding: 7px 16px; border-top: 1px solid var(--border); background: #fffdf6;

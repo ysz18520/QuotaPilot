@@ -1,6 +1,10 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('quotaPilot', {
+  version: require('../../package.json').version,
+  openCodexThread: (threadId) => ipcRenderer.invoke('codex:open', threadId),
+  getCodexProgress: (threadId, turnId) => ipcRenderer.invoke('codex:progress', threadId, turnId),
+  getCodexConclusion: (threadId) => ipcRenderer.invoke('codex:conclusion', threadId),
   getState: () => ipcRenderer.invoke('app:getState'),
   refreshQuota: () => ipcRenderer.invoke('quota:refresh'),
   refreshConversations: () => ipcRenderer.invoke('conv:refresh'),

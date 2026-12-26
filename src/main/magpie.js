@@ -111,8 +111,8 @@ function analyzeQuota(rawEntries, settings) {
       continue;
     }
 
-    const plan = String(item.plan || '').toLowerCase();
-    const isFree = plan === 'free';
+    const plan = String(item.plan || '').toLowerCase().trim();
+    const isFree = /(?:^|\s)free(?:$|\s)/.test(plan);
     const isDisabledByUser = item.pin ? disabledSet.has(item.pin) : false;
     const isExpired = item.until ? Date.parse(item.until) <= nowMs : false;
 
@@ -158,10 +158,11 @@ function analyzeQuota(rawEntries, settings) {
       ignoreReason = '已手动停用';
     }
 
-    const available = !ignored && !isExpired && exhaustedWindows.length === 0;
+    const available = !ignored && !isExpired && !item.error && blockingWindows.length > 0 && exhaustedWindows.length === 0;
 
     codexAccounts.push({
       pin: item.pin || item.user || `codex-${codexAccounts.length}`,
+      hasAccountPin: Boolean(item.pin),
       user: item.user || '未知账号',
       plan: item.plan || 'unknown',
       isFree,

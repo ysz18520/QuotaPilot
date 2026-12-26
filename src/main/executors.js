@@ -3,27 +3,11 @@ const fs = require('fs');
 const path = require('path');
 const { createCodexDesktopTask } = require('./codex-desktop');
 
-const QUOTA_ERROR_PATTERNS = [
-  /\b429\b/i,
-  /usage\s+limit/i,
-  /rate[\s_-]*limit/i,
-  /quota[\s_-]*(exceeded|exhausted|reached|limit)/i,
-  /out\s+of\s+(its\s+)?allowance/i,
-  /not\s+asked\s+again\s+before/i,
-  /insufficient[_\s-]*quota/i,
-  /too\s+many\s+requests/i,
-  /resource[_\s-]*exhausted/i,
-  /额度用尽/,
-  /已达上限/,
-  /限流/,
-];
+const os = require('os');
+const { randomUUID } = require('crypto');
+const { isQuotaErrorText, messageText } = require('./codex-rollout');
 
 const WRITER_CONFLICT_RE = /thread-store conflict|already has an active writer/i;
-
-function isQuotaErrorText(text) {
-  if (!text) return false;
-  return QUOTA_ERROR_PATTERNS.some((re) => re.test(text));
-}
 
 function isWriterConflictText(text) {
   if (!text) return false;
@@ -160,13 +144,15 @@ function summarizeJsonEvent(obj) {
   return null;
 }
 
-function buildCodexArgs(task, settings, useResumeSession, useForkSession = false) {
+function buildCodexArgs(task, settings, useResumeSession, outputFile) {
   const model = task.model || settings.defaultCodexModel;
   const perm = task.permissionMode || settings.defaultCodexPermission || 'approve-for-me';
 
-  if ((useForkSession || useResumeSession) && task.sessionId) {
-    const subcmd = useForkSession ? 'fork' : 'resume';
-    const args = ['exec', subcmd, '--json', '--skip-git-repo-check'];
+  const args = ['exec'];
+  if (useResumeSession && task.sessionId) args.push('resume');
+  args.push('--json', '--skip-git-repo-check', '--output-last-message', outputFile);
+
+  if (useResumeSession && task.sessionId) {
     if (model) args.push('-m', model);
     if (task.reasoningEffort) args.push('-c', `model_reasoning_effort=${task.reasoningEffort}`);
     if (perm === 'bypass') {
@@ -176,7 +162,6 @@ function buildCodexArgs(task, settings, useResumeSession, useForkSession = false
     return args;
   }
 
-  const args = ['exec', '--json', '--skip-git-repo-check'];
   if (task.workDir) args.push('-C', task.workDir);
   if (model) args.push('-m', model);
   if (task.reasoningEffort) args.push('-c', `model_reasoning_effort=${task.reasoningEffort}`);
@@ -220,18 +205,20 @@ function createCliTask({
   task,
   settings,
   useResumeSession,
-  useForkSession = false,
   promptText,
   turnLabel,
   onLog,
   onSessionId,
+  onAccepted,
   onAssistantMessage,
+  onProgress,
 }) {
   const workDir = task.workDir && fs.existsSync(task.workDir) ? task.workDir : process.cwd();
   const isCodex = task.executor === 'codex';
   const binPath = isCodex ? settings.codexPath : settings.agyPath;
+  const outputFile = isCodex ? path.join(os.tmpdir(), 'quotapilot-' + randomUUID() + '.txt') : null;
   const args = isCodex
-    ? buildCodexArgs(task, settings, useResumeSession, useForkSession)
+    ? buildCodexArgs(task, settings, useResumeSession, outputFile)
     : buildAntigravityArgs(task, settings, useResumeSession);
 
   let child = null;
@@ -240,7 +227,10 @@ function createCliTask({
   let detectedWriterConflict = false;
   let lastErrorText = '';
   let lastAssistantText = '';
-  let capturedSessionId = useForkSession ? null : task.sessionId || null;
+  let capturedSessionId = task.sessionId || null;
+  let wrongThread = false;
+  let turnFailed = false;
+  let turnStarted = false;
   let settled = false;
   let cancelTimer = null;
   let resolvePromise = null;
@@ -249,6 +239,13 @@ function createCliTask({
     if (settled) return;
     settled = true;
     if (cancelTimer) clearTimeout(cancelTimer);
+    if (outputFile) {
+      try {
+        fs.unlinkSync(outputFile);
+      } catch (error) {
+        if (error.code !== 'ENOENT') onLog('warn', '未能移除临时结果文件');
+      }
+    }
     resolvePromise(result);
   };
 
@@ -287,6 +284,31 @@ function createCliTask({
     let stdoutBuf = '';
     let stderrBuf = '';
 
+    const handleCodexEvent = (obj) => {
+      if (obj.type === 'thread.started') {
+        const sid = extractSessionIdFromJson(obj);
+        if (sid && capturedSessionId && sid !== capturedSessionId) {
+          wrongThread = true;
+        } else if (sid && !capturedSessionId) {
+          capturedSessionId = sid;
+          onSessionId(sid);
+        }
+      } else if (obj.type === 'turn.started' && !wrongThread) {
+        turnStarted = true;
+        onAccepted(obj.turn_id);
+      } else if (obj.type === 'error' || obj.type === 'turn.failed') {
+        const error = obj.error || obj;
+        lastErrorText = typeof error === 'string' ? error : error.message || 'Codex 执行失败';
+        detectedQuotaError ||= isQuotaErrorText(lastErrorText) || isQuotaErrorText(JSON.stringify(error.codex_error_info));
+        detectedWriterConflict ||= isWriterConflictText(lastErrorText);
+        turnFailed ||= obj.type === 'turn.failed';
+      } else if (turnStarted && !wrongThread && obj.type === 'item.completed' && obj.item?.type === 'agent_message') {
+        const text = messageText(obj.item.text || obj.item.content);
+        if (obj.item.phase === 'final_answer') lastAssistantText = text;
+        else if (text && (!obj.item.phase || obj.item.phase === 'commentary')) onProgress?.(text, obj.timestamp);
+      }
+    };
+
     const handleStdoutLine = (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
@@ -294,6 +316,7 @@ function createCliTask({
       if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
         try {
           const obj = JSON.parse(trimmed);
+          if (isCodex) return handleCodexEvent(obj);
           const sid = extractSessionIdFromJson(obj);
           if (sid && sid !== capturedSessionId) {
             capturedSessionId = sid;
@@ -321,7 +344,7 @@ function createCliTask({
         } catch (_) {}
       }
 
-      onLog('stdout', trimmed);
+      if (!isCodex) onLog('stdout', trimmed);
       if (isQuotaErrorText(trimmed)) {
         detectedQuotaError = true;
         lastErrorText = trimmed;
@@ -335,7 +358,7 @@ function createCliTask({
     const handleStderrLine = (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
-      onLog('stderr', trimmed);
+      if (!isCodex) onLog('stderr', trimmed);
       if (isQuotaErrorText(trimmed)) {
         detectedQuotaError = true;
         lastErrorText = trimmed;
@@ -347,15 +370,20 @@ function createCliTask({
       }
     };
 
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdin.on('error', (error) => {
+      if (!cancelled) lastErrorText = error.message;
+    });
     child.stdout.on('data', (chunk) => {
-      stdoutBuf += chunk.toString('utf8');
+      stdoutBuf += chunk;
       const lines = stdoutBuf.split(/\r?\n/);
       stdoutBuf = lines.pop() || '';
       for (const l of lines) handleStdoutLine(l);
     });
 
     child.stderr.on('data', (chunk) => {
-      stderrBuf += chunk.toString('utf8');
+      stderrBuf += chunk;
       const lines = stderrBuf.split(/\r?\n/);
       stderrBuf = lines.pop() || '';
       for (const l of lines) handleStderrLine(l);
@@ -371,7 +399,22 @@ function createCliTask({
       if (stdoutBuf.trim()) handleStdoutLine(stdoutBuf);
       if (stderrBuf.trim()) handleStderrLine(stderrBuf);
 
-      const ok = !cancelled && code === 0 && !detectedQuotaError;
+      if (isCodex && !cancelled && code === 0 && !turnFailed) {
+        // CLI JSON can contain unlabelled commentary. The output file is the final reply only.
+        try {
+          lastAssistantText = fs.readFileSync(outputFile, 'utf8').trim() || lastAssistantText;
+        } catch (error) {
+          if (error.code !== 'ENOENT') lastErrorText = '无法读取 Codex 最终回复';
+        }
+        if (lastAssistantText) detectedQuotaError = false;
+        else if (!lastErrorText) lastErrorText = 'Codex 未返回最终回复，请查看原对话。';
+      }
+      if (wrongThread) {
+        lastErrorText = 'Codex CLI 返回了不同的对话，请在原对话核对。';
+        detectedQuotaError = false;
+      }
+      const ok = !cancelled && code === 0 && !detectedQuotaError && !detectedWriterConflict &&
+        !turnFailed && !wrongThread && (!isCodex || Boolean(lastAssistantText));
       if (!ok && !cancelled && !lastErrorText) {
         lastErrorText = detectedQuotaError
           ? '触发限流或额度耗尽 (429)'
@@ -383,6 +426,7 @@ function createCliTask({
         cancelled,
         quotaExhausted: detectedQuotaError,
         writerConflict: detectedWriterConflict,
+        accepted: turnStarted,
         exitCode: code,
         sessionId: capturedSessionId,
         lastError: ok ? null : lastErrorText,
@@ -448,14 +492,11 @@ function cancelledTaskResult(sessionId) {
 function executeTask(options) {
   const {
     task,
-    settings,
     useResumeSession,
-    useForkSession = false,
     promptText,
-    turnLabel,
     onLog,
-    onSessionId,
-    onAssistantMessage,
+    onAccepted,
+    onTransport,
   } = options;
 
   let cancelled = false;
@@ -465,17 +506,19 @@ function executeTask(options) {
     const canUseDesktop =
       task.executor === 'codex' &&
       useResumeSession &&
-      !useForkSession &&
-      settings.codexDesktopDirectSend !== false &&
       Boolean(task.sessionId);
 
     if (canUseDesktop) {
       const desktopHandle = createCodexDesktopTask({
         threadId: task.sessionId,
-        rolloutPath: task.rolloutPath,
+        title: task.title,
         promptText,
         onLog,
-        onAssistantMessage,
+        onAccepted,
+        onTransport,
+        onProgress: options.onProgress,
+        onStopUnconfirmed: options.onStopUnconfirmed,
+        canSubmit: options.canSubmit,
       });
       currentHandle = desktopHandle;
       if (cancelled) desktopHandle.cancel();
@@ -484,8 +527,9 @@ function executeTask(options) {
       if (desktopResult.mode === 'result') {
         return desktopResult.result;
       }
-      if (cancelled) return cancelledTaskResult(task.sessionId);
-      onLog('warn', `${desktopResult.reason || 'Codex 桌面端直发不可用'}，回退到 codex exec resume`);
+      if (cancelled || options.canSubmit?.() === false) return cancelledTaskResult(task.sessionId);
+      onTransport?.('cli');
+      onLog('warn', 'Codex 桌面端已关闭，使用 CLI 继续原对话。');
     }
 
     if (cancelled) return cancelledTaskResult(task.sessionId);
@@ -498,7 +542,6 @@ function executeTask(options) {
   return {
     promise,
     cancel() {
-      if (cancelled) return;
       cancelled = true;
       if (currentHandle) currentHandle.cancel();
     },

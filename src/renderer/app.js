@@ -1,4 +1,5 @@
 const api = window.quotaPilot;
+document.title = `QuotaPilot v${api.version}`;
 
 let appState = null;
 let activeClient = 'codex';
@@ -10,6 +11,9 @@ let toastTimer = null;
 let historyIndex = -1; // -1 = not browsing history; 0..N-1 = index in history list
 let historyDraft = '';
 let draftChips = [];
+let conclusionRequest = null;
+let progressRequest = null;
+let displayedConclusion = null;
 
 const $ = (id) => document.getElementById(id);
 
@@ -190,6 +194,7 @@ function renderConversationList() {
   const qSearch = ($('conv-search').value || '').trim().toLowerCase();
   const onlyQueued = $('filter-queued-only').checked;
   const baseList = activeClient === 'codex' ? codexList : agyList;
+  const legacyIds = new Set(codexList.map((conv) => conv.queue?.legacyThreadId).filter(Boolean));
 
   const filtered = baseList.filter((c) => {
     const activeItems = (c.queue?.items || []).filter((i) => i.status !== 'done');
@@ -226,7 +231,9 @@ function renderConversationList() {
 
     let queuePill = '';
     if (head) {
-      if (head.status === 'running') queuePill = `<span class="queue-pill running">执行 ${activeItems.length}</span>`;
+      if (head.stopState) queuePill = `<span class="queue-pill waiting">${head.stopState === 'pending' ? '停止中' : '停止待确认'}</span>`;
+      else if (c.queue.paused) queuePill = `<span class="queue-pill waiting">暂停 ${activeItems.length}</span>`;
+      else if (head.status === 'running') queuePill = `<span class="queue-pill running">执行 ${activeItems.length}</span>`;
       else if (head.status === 'waiting_quota' || head.status === 'waiting_idle') queuePill = `<span class="queue-pill waiting">待发 ${activeItems.length}</span>`;
       else if (head.status === 'failed' || head.status === 'waiting_window') queuePill = `<span class="queue-pill failed">暂停 ${activeItems.length}</span>`;
       else queuePill = `<span class="queue-pill queued">${activeItems.length}</span>`;
@@ -242,7 +249,7 @@ function renderConversationList() {
         <div class="conv-item-top">
           <div class="conv-title-wrap">
             ${c.isPinned ? '<span class="pin-mark">📌</span>' : ''}
-            <span class="conv-item-title">${escapeHtml(c.title)}</span>
+            <span class="conv-item-title">${legacyIds.has(c.id) ? '旧分支 · ' : ''}${escapeHtml(c.title)}</span>
           </div>
           <div class="conv-item-badges">
             ${alertBadge}
@@ -287,12 +294,14 @@ function renderGuardrailStrip() {
   let shortText = '';
   if (mode === 'drain') {
     shortText = ms.nextTransitionAt
-      ? `疯狂榨干中 · ${formatDateTimeShort(ms.nextTransitionAt)} 自动停止并切回工作日`
+      ? `疯狂榨干中 · ${formatDateTimeShort(ms.nextTransitionAt)} 暂停剩余队列，切回工作日`
       : '疯狂榨干中';
   } else if (ms.blocked) {
     shortText = ms.inWorkHours
       ? `工作日保护中 · 下班 ${appState.settings.workdayMode?.offWork || '18:00'} 自动续跑`
-      : `控窗保护中 · 预留 ${appState.settings.workdayMode?.workStart || '10:00'} 满血上班`;
+      : `上班前保护中 · 为 ${appState.settings.workdayMode?.workStart || '10:00'} 预留额度`;
+  } else if (ms.inPreWorkGuard) {
+    shortText = `仅使用当前余量 · ${formatClock(ms.nextTransitionAt)} 暂停`;
   } else {
     shortText = ms.nextTransitionAt
       ? `工作日模式 · ${formatClock(ms.nextTransitionAt)} 进入控窗保护`
@@ -300,6 +309,101 @@ function renderGuardrailStrip() {
   }
 
   textEl.textContent = `${shortText}${clock}`;
+}
+
+function deliveryLabel(item) {
+  if (item.transport === 'desktop') return 'Codex 窗口';
+  if (item.transport === 'cli') return 'Codex CLI';
+  return '';
+}
+
+function previewText(full) {
+  const preview = full
+    .replace(/!?\[([^\]]+)\]\((?:<[^>]+>|[^)]+)\)/g, '$1')
+    .replace(/^#{1,6}\s+|\*\*|`/gm, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const chars = Array.from(preview);
+  return chars.length > 140 ? chars.slice(0, 140).join('') + '…' : preview;
+}
+
+function renderConclusionText(expanded) {
+  const full = displayedConclusion.text;
+  const short = previewText(full);
+  $('conclusion-text').textContent = expanded ? full : short;
+  const button = $('btn-expand-conclusion');
+  button.hidden = short === full;
+  button.textContent = expanded ? '收起' : '展开';
+  button.setAttribute('aria-expanded', String(expanded));
+}
+
+function showConclusion(threadId, result) {
+  if (displayedConclusion?.threadId === threadId && displayedConclusion?.text === result?.text &&
+      displayedConclusion?.timestamp === result?.timestamp) return;
+  displayedConclusion = result ? { ...result, threadId } : null;
+  $('conclusion').hidden = !result;
+  if (!result) {
+    $('conclusion-text').textContent = '';
+    return;
+  }
+  $('conclusion-time').textContent = formatDateTimeShort(result.timestamp);
+  renderConclusionText(false);
+}
+
+function renderCodexConclusion(conv, doneItems) {
+  const threadId = conv.executor === 'codex' ? conv.id : null;
+  $('btn-open-codex').hidden = !threadId;
+  $('btn-open-legacy').hidden = !conv.queue?.legacyThreadId;
+  if (!threadId) {
+    conclusionRequest = null;
+    showConclusion(null, null);
+    return;
+  }
+  const latest = doneItems.findLast((item) => item.resultThreadId === threadId && item.lastSummary);
+  const stamp = [threadId, conv.turnId || conv.updatedAt, conv.turnType, latest?.finishedAt].join('/');
+  if (conclusionRequest?.stamp === stamp) return;
+  const request = { stamp };
+  conclusionRequest = request;
+  if (displayedConclusion?.threadId !== threadId) showConclusion(threadId, null);
+  if (latest && (!displayedConclusion || latest.finishedAt > displayedConclusion.timestamp)) {
+    showConclusion(threadId, { text: latest.lastSummary, timestamp: latest.finishedAt });
+  }
+  api.getCodexConclusion(threadId).then((result) => {
+    if (request !== conclusionRequest || selectedKey !== conv.key || !result) return;
+    if (!latest || result.timestamp > latest.finishedAt) showConclusion(threadId, result);
+  });
+}
+
+function showProgress(text, timestamp, label) {
+  $('progress').hidden = !text;
+  $('progress-label').textContent = label || '最新进度';
+  $('progress-time').textContent = formatDateTimeShort(timestamp);
+  $('progress-text').textContent = text ? previewText(text) : '';
+}
+
+function renderProgress(conv, head) {
+  if (conv.executor === 'codex' && head?.lastProgress) {
+    progressRequest = null;
+    const current = head.status === 'running' && head.turnAccepted && head.progressTurnId === head.turnId;
+    showProgress(head.lastProgress, head.progressAt, current ? '最新进度' : '上次进度');
+    return;
+  }
+  const running = conv.turnType === 'task_started';
+  const interrupted = conv.needsContinue || conv.turnType === 'turn_aborted';
+  if (!conv.turnId || (!running && !interrupted) || head?.status === 'running') {
+    progressRequest = null;
+    showProgress();
+    return;
+  }
+  const stamp = [conv.key, conv.turnId, conv.lastTurnAt].join('/');
+  if (progressRequest?.stamp === stamp) return;
+  if (progressRequest?.turnId !== conv.turnId) showProgress();
+  const request = { stamp, turnId: conv.turnId };
+  progressRequest = request;
+  api.getCodexProgress(conv.id, conv.turnId).then((result) => {
+    if (request !== progressRequest || selectedKey !== conv.key) return;
+    showProgress(result?.text, result?.timestamp, running ? '最新进度' : '上次进度');
+  });
 }
 
 function renderActiveConversation() {
@@ -336,16 +440,23 @@ function renderActiveConversation() {
 
   $('active-conv-title').textContent = conv.title;
   $('active-conv-cwd').textContent = conv.cwd || '';
-  $('btn-delete-virtual').hidden = !conv.isVirtualNew;
-  $('btn-toggle-conv-pause').textContent = q.paused ? '恢复' : '暂停';
-
   const activeItems = (q.items || []).filter((i) => i.status !== 'done');
   const doneItems = (q.items || []).filter((i) => i.status === 'done');
   const head = activeItems[0];
+  const stopping = head?.stopState === 'pending';
+  const unconfirmed = head?.stopState === 'unconfirmed';
+  const stopLabel = stopping ? '正在停止' : '停止待确认';
+  $('btn-delete-virtual').hidden = !conv.isVirtualNew;
+  $('btn-delete-virtual').disabled = head?.status === 'running';
+  $('btn-toggle-conv-pause').disabled = Boolean(head?.stopState);
+  $('btn-toggle-conv-pause').textContent = head?.stopState ? '已暂停排队' : q.paused ? '恢复' : '暂停';
+  renderProgress(conv, head);
+  renderCodexConclusion(conv, doneItems);
 
   const statePill = $('active-conv-state');
   statePill.className = 'state-pill';
-  if (q.paused) statePill.textContent = '已暂停';
+  if (head?.stopState) { statePill.classList.add('wait'); statePill.textContent = stopLabel; }
+  else if (q.paused) statePill.textContent = conv.externalBusy ? '排队暂停 · 对话运行中' : '已暂停';
   else if (head?.status === 'running') { statePill.classList.add('ok'); statePill.textContent = '执行中'; }
   else if (head?.status === 'waiting_quota') { statePill.classList.add('wait'); statePill.textContent = head.nextRetryAt ? `等 ${formatClock(head.nextRetryAt)}` : '等额度'; }
   else if (head?.status === 'waiting_idle') { statePill.classList.add('wait'); statePill.textContent = '等桌面端完成'; }
@@ -365,6 +476,7 @@ function renderActiveConversation() {
   }
 
   const itemsEl = $('queue-items');
+  itemsEl.hidden = activeItems.length === 0 && doneItems.length > 0;
   if (activeItems.length === 0) {
     itemsEl.innerHTML = `<div class="queue-empty-hint">暂无排队指令，在下方输入或点快捷按钮添加</div>`;
   } else {
@@ -372,17 +484,24 @@ function renderActiveConversation() {
       .map((item, idx) => {
         const num = idx + 1;
         let statusLabel = '';
-        if (item.status === 'running') statusLabel = '执行中';
+        if (item.stopState) statusLabel = stopLabel;
+        else if (item.status === 'running' && conv.executor === 'codex') {
+          const route = deliveryLabel(item);
+          statusLabel = route ? route + (item.turnAccepted ? ' · 已收到，执行中' : ' · 等待确认') : '正在检测 Codex';
+        }
+        else if (item.status === 'running') statusLabel = '执行中';
+        else if (q.paused || !summary.schedulerEnabled) statusLabel = '已暂停';
         else if (item.status === 'waiting_quota') statusLabel = item.nextRetryAt ? `等 ${formatClock(item.nextRetryAt)} (${formatCountdown(Date.parse(item.nextRetryAt))})` : '等额度';
         else if (item.status === 'waiting_idle') statusLabel = '等桌面端完成';
         else if (item.status === 'waiting_window') statusLabel = '保护暂停';
         else if (item.status === 'failed') statusLabel = '失败';
+        else if (appState.modeStatus?.blocked) statusLabel = '等待保护结束';
         else statusLabel = idx === 0 ? '即将发送' : `等 #${num - 1} 完成`;
 
         const isEditing = editingItemId === item.id;
         const buttons = [];
         if (item.status === 'running') {
-          buttons.push(`<button class="btn-danger-ghost" data-act="stopRun">停止</button>`);
+          if (!stopping) buttons.push(`<button class="btn-danger-ghost" data-act="stopRun">${unconfirmed ? '重试停止' : '停止'}</button>`);
         } else {
           if (idx > 0) buttons.push(`<button class="btn-mini" data-act="up" data-id="${item.id}">↑</button>`);
           if (idx < activeItems.length - 1) buttons.push(`<button class="btn-mini" data-act="down" data-id="${item.id}">↓</button>`);
@@ -400,7 +519,7 @@ function renderActiveConversation() {
              </div>`
           : `<div class="q-text">${escapeHtml(item.text)}</div>`;
 
-        const noteHtml = item.lastError && item.status !== 'waiting_quota'
+        const noteHtml = item.lastError
           ? `<div class="q-note ${item.status === 'failed' || item.status === 'waiting_window' ? 'error' : ''}">${escapeHtml(item.lastError)}</div>`
           : '';
 
@@ -409,7 +528,7 @@ function renderActiveConversation() {
             <div class="q-item-head">
               <div class="q-item-left">
                 <span class="q-num">#${num}</span>
-                <span class="q-status ${item.status}">${escapeHtml(statusLabel)}</span>
+                <span class="q-status ${item.stopState || item.status}">${escapeHtml(statusLabel)}</span>
                 ${item.isAutoLoop ? '<span class="badge" style="background:#fef3c7;color:#92400e;">循环</span>' : ''}
                 ${item.wasInterrupted ? '<span class="badge" style="background:#e0f2fe;color:#0369a1;">续跑</span>' : ''}
               </div>
@@ -439,7 +558,9 @@ function renderActiveConversation() {
         else if (act === 'cancelEdit') { editingItemId = null; renderActiveConversation(); }
         else if (act === 'saveEdit') {
           const val = $(`edit-ta-${id}`)?.value?.trim();
-          if (val) appState = await api.updateItem(conv.key, id, { text: val });
+          if (val) appState = await api.updateItem(conv.key, id, {
+            text: val, wasInterrupted: false, lastProgress: '', progressAt: null, progressTurnId: null,
+          });
           editingItemId = null;
           renderAll();
         }
@@ -456,7 +577,15 @@ function renderActiveConversation() {
     $('done-list').innerHTML = doneItems
       .slice()
       .reverse()
-      .map((d) => `<div class="done-item"><span>✓ ${escapeHtml(d.text.slice(0, 120))}${d.text.length > 120 ? '...' : ''}</span><span class="mono-num">${d.finishedAt ? formatClock(d.finishedAt) : ''}</span></div>`)
+      .map((d) => {
+        const legacy = d.resultThreadId && d.resultThreadId === q.legacyThreadId;
+        const answer = conv.executor === 'codex' && d.resultThreadId && d.lastSummary
+          ? `<div class="conclusion-text">${escapeHtml(d.lastSummary)}</div>` : '';
+        return `<div class="done-item">
+          <div>✓ ${legacy ? '旧分支 · ' : ''}${deliveryLabel(d) ? deliveryLabel(d) + ' · ' : ''}${escapeHtml(d.text.slice(0, 120))}${d.text.length > 120 ? '…' : ''}${answer}</div>
+          <span class="mono-num">${formatDateTimeShort(d.finishedAt)}</span>
+        </div>`;
+      })
       .join('');
   }
 
@@ -567,7 +696,9 @@ function renderPoolAndModes() {
   $('btn-drain-submit').textContent = isDrain ? '更新截止时间' : '开启榨干';
 
   const daysStr = (wd.workDays || [1, 2, 3, 4, 5]).map((d) => `周${WEEKDAY_NAMES[d]}`).join(' ');
-  $('workday-summary-line').textContent = `${daysStr} · ${wd.workStart || '10:00'}–${wd.offWork || '18:00'} 保护 · ${wd.autoPingEnabled !== false ? `自动打点「${wd.pingPrompt || '你好'}」(+${wd.pingAfterResetMinutes || 1}分续点)` : '未开打点'}`;
+  const secondRound = wd.pingSecondRound !== false ? ` · 重置 ${wd.pingAfterResetMinutes || 1} 分钟后续点` : '';
+  const pingSummary = wd.autoPingEnabled !== false ? `自动打点「${wd.pingPrompt || '你好'}」${secondRound}` : '未开打点';
+  $('workday-summary-line').textContent = `${daysStr} · ${wd.workStart || '10:00'}–${wd.offWork || '18:00'} 保护 · ${pingSummary}`;
 
   $('btn-ping-now').disabled = Boolean(appState.pingStatus?.busy);
   $('btn-ping-now').textContent = appState.pingStatus?.busy ? '打点中...' : '立即打点';
@@ -577,7 +708,6 @@ function renderPoolAndModes() {
   const paid = accounts.filter((a) => !a.isFree);
   const freeAccs = accounts.filter((a) => a.isFree);
   const pingAccounts = appState.pingStatus?.accounts || {};
-  const afterMin = Math.max(1, Number(wd.pingAfterResetMinutes) || 1);
 
   const codexListEl = $('pool-codex-list');
   if (paid.length === 0) {
@@ -598,13 +728,12 @@ function renderPoolAndModes() {
           .join('');
 
         const rec = pingAccounts[acc.pin] || {};
-        const w5 = acc.windows.find((w) => /5\s*hour/i.test(String(w.name || '')));
         let pingTag = `打点 ${wd.pingStartTime || wd.workStart || '10:00'}`;
-        if (rec.round2Status === 'done') pingTag = `打点 ✓✓`;
-        else if (rec.round2TargetAt) pingTag = `下轮打点 ${formatClock(rec.round2TargetAt)}`;
-        else if (w5 && w5.used > 0 && w5.resetsAt) {
-          pingTag = `下轮打点 ${formatClock(new Date(Date.parse(w5.resetsAt) + afterMin * 60000).toISOString())}`;
-        }
+        if (isDrain || !wd.autoPingEnabled || acc.ignored || acc.isExpired) pingTag = '';
+        else if (rec.lastError) pingTag = '打点失败';
+        else if (rec.round2At) pingTag = rec.round2Status === 'active' ? '第二轮已在用' : '第二轮已发送';
+        else if (rec.round2TargetAt && wd.pingSecondRound !== false) pingTag = `下轮打点 ${formatClock(rec.round2TargetAt)}`;
+        else if (rec.round1At) pingTag = rec.round1Status === 'active' ? '首轮已在用' : '首轮已发送';
 
         const stateCls = acc.available ? 'ok' : 'wait';
         const stateTxt = acc.isDisabledByUser
@@ -740,7 +869,6 @@ function populateSettingsModal() {
   $('set-agy-mode').value = s.defaultAgyMode || 'auto';
   $('set-resume-prompt').value = s.resumePrompt || '';
   $('set-ignore-free').checked = s.ignoreFreeAccounts !== false;
-  $('set-auto-fork').checked = s.autoForkOnWriterConflict !== false;
   $('set-minimize-tray').checked = s.minimizeToTray !== false;
   $('set-notifications').checked = s.desktopNotifications !== false;
   $('agy-install-hint').hidden = Boolean(appState.binaries?.agy);
@@ -749,9 +877,14 @@ function populateSettingsModal() {
 async function selectConversation(key) {
   selectedKey = key;
   editingItemId = null;
+  conclusionRequest = null;
+  progressRequest = null;
+  $('queue-scroll').scrollTop = 0;
+  $('done-drawer').open = false;
   $('conv-options-drawer').hidden = true;
   const logs = await api.getLogs(key);
   logsCache.set(key, logs);
+  if (selectedKey !== key) return;
   renderConversationList();
   renderActiveConversation();
   $('composer-input').focus();
@@ -761,7 +894,7 @@ function buildMetaForConv(conv) {
   return {
     key: conv.key,
     executor: conv.executor,
-    threadId: conv.queue?.threadId || conv.id || null,
+    threadId: conv.id || conv.queue?.threadId || null,
     isVirtualNew: Boolean(conv.isVirtualNew),
     title: conv.title,
     workDir: conv.cwd,
@@ -891,10 +1024,20 @@ function bindEvents() {
     const res = await api.emergencyStopAll();
     appState = res.state;
     renderAll();
-    showToast(res.stoppedCount > 0 ? `已急停 ${res.stoppedCount} 条指令` : '已暂停自动排队');
+    showToast(res.stoppedCount > 0 ? `已请求停止 ${res.stoppedCount} 条指令` : '已暂停自动排队');
   });
 
   // Active conversation actions
+  $('btn-expand-conclusion').addEventListener('click', (event) => {
+    renderConclusionText(event.currentTarget.getAttribute('aria-expanded') !== 'true');
+  });
+  for (const buttonId of ['btn-open-codex', 'btn-open-legacy']) {
+    $(buttonId).addEventListener('click', async () => {
+      const conv = getSelectedConversation();
+      const threadId = buttonId === 'btn-open-legacy' ? conv?.queue?.legacyThreadId : conv?.id;
+      if (threadId && !(await api.openCodexThread(threadId))) showToast('无法打开 Codex 对话');
+    });
+  }
   $('btn-open-conv-dir').addEventListener('click', () => {
     const conv = getSelectedConversation();
     if (conv?.cwd) api.openPath(conv.cwd);
@@ -1086,12 +1229,17 @@ function bindEvents() {
     e.preventDefault();
     const workDays = Array.from($('wd-days').querySelectorAll('input[type="checkbox"]:checked')).map((cb) => Number(cb.value));
     const startVal = $('wd-start').value || '10:00';
+    const endVal = $('wd-off').value || '18:00';
+    if (endVal <= startVal) {
+      showToast('下班时间应晚于上班时间');
+      return;
+    }
     appState = await api.updateSettings({
       operatingMode: 'workday',
       workdayMode: {
         workDays,
         workStart: startVal,
-        offWork: $('wd-off').value || '18:00',
+        offWork: endVal,
         pingStartTime: startVal,
         pingAfterResetMinutes: Math.max(1, Number($('wd-ping-after').value) || 1),
         autoPingEnabled: $('wd-ping-enabled').checked,
@@ -1119,10 +1267,10 @@ function bindEvents() {
       const now = new Date();
       let target = new Date(now);
       if (preset === 'tomorrow-08') {
-        if (now.getHours() >= 8) target.setDate(target.getDate() + 1);
+        target.setDate(target.getDate() + 1);
         target.setHours(8, 0, 0, 0);
       } else if (preset === 'tomorrow-10') {
-        if (now.getHours() >= 10) target.setDate(target.getDate() + 1);
+        target.setDate(target.getDate() + 1);
         target.setHours(10, 0, 0, 0);
       } else if (preset === 'plus-6h') {
         target = new Date(now.getTime() + 6 * 60 * 60 * 1000);
@@ -1146,7 +1294,7 @@ function bindEvents() {
     });
     populatePoolModeForms();
     renderAll();
-    showToast(`疯狂榨干已开启，${formatDateTimeShort(cutoffIso)} 自动停机切回工作日模式`);
+    showToast(`疯狂榨干已开启，${formatDateTimeShort(cutoffIso)} 暂停剩余队列并切回工作日模式`);
   });
 
   $('btn-exit-drain').addEventListener('click', async () => {
@@ -1184,7 +1332,6 @@ function bindEvents() {
       defaultAgyMode: $('set-agy-mode').value,
       resumePrompt: $('set-resume-prompt').value.trim() || '继续，额度已恢复，请接着完成上面未完成的工作。',
       ignoreFreeAccounts: $('set-ignore-free').checked,
-      autoForkOnWriterConflict: $('set-auto-fork').checked,
       minimizeToTray: $('set-minimize-tray').checked,
       desktopNotifications: $('set-notifications').checked,
     });
@@ -1225,6 +1372,7 @@ function bindEvents() {
 }
 
 async function init() {
+  $('app-version').textContent = 'v' + api.version;
   bindEvents();
   appState = await api.getState();
   populatePoolModeForms();
@@ -1232,8 +1380,9 @@ async function init() {
 
   const codexConvs = getMergedConversations('codex');
   if (codexConvs.length > 0) {
-    // Auto-select first conversation needing continue, otherwise first pinned/latest conversation
-    const pref = codexConvs.find((c) => c.needsContinue) || codexConvs[0];
+    const pref = codexConvs.find((c) => c.queue?.items.some((item) => item.status === 'running')) ||
+      codexConvs.find((c) => c.queue?.items.some((item) => item.status !== 'done')) ||
+      codexConvs.find((c) => c.needsContinue) || codexConvs[0];
     await selectConversation(pref.key);
   }
 }

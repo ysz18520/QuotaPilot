@@ -1,11 +1,22 @@
 const { app, BrowserWindow, Tray, Menu, ipcMain, dialog, Notification, shell, nativeImage } = require('electron');
+const fs = require('fs');
 const path = require('path');
 const { Store, defaultQuickChips } = require('./store');
 const { Scheduler } = require('./scheduler');
+const { findCodexConversation } = require('./conversations');
+const { latestConclusion, latestProgress } = require('./codex-rollout');
+const { openCodexThread } = require('./codex-desktop');
 
 // Single-Instance Mutex Lock ("竞争锁"): prevents opening multiple EXEs
-const gotTheLock = app.requestSingleInstanceLock();
+const version = app.getVersion();
+const instanceFile = path.join(app.getPath('userData'), 'running-version');
+const gotTheLock = app.requestSingleInstanceLock({ version });
 if (!gotTheLock) {
+  let runningVersion;
+  try { runningVersion = fs.readFileSync(instanceFile, 'utf8'); } catch {}
+  if (runningVersion !== version) {
+    dialog.showErrorBox(`QuotaPilot v${version} 未启动`, '另一个版本仍在运行。请先右键托盘图标选择「彻底退出」，再启动新版。');
+  }
   app.quit();
   process.exit(0);
 }
@@ -30,12 +41,13 @@ function showMainWindow() {
   mainWindow.focus();
 }
 
-app.on('second-instance', () => {
+app.on('second-instance', (_event, _argv, _cwd, data) => {
   showMainWindow();
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('app:notice', {
       type: 'info',
-      message: 'QuotaPilot 已在运行中（单实例互斥锁生效），已为你切换到当前窗口。',
+      message: data?.version === version ? `已切换到 QuotaPilot v${version}。` :
+        `当前运行的是 v${version}。切换版本请先从托盘彻底退出。`,
     });
   }
 });
@@ -85,7 +97,7 @@ function updateTray(payload) {
     const avail = payload.quota?.codex?.availableCount ?? 0;
     tooltip = `QuotaPilot [${modeName}] · Codex 可用 ${avail} 个 · 队列空闲`;
   }
-  tray.setToolTip(tooltip);
+  tray.setToolTip(tooltip.replace('QuotaPilot', `QuotaPilot v${version}`));
 
   const menu = Menu.buildFromTemplate([
     { label: '打开 QuotaPilot', click: () => showMainWindow() },
@@ -136,7 +148,7 @@ function createWindow() {
     height: 830,
     minWidth: 1020,
     minHeight: 660,
-    title: 'QuotaPilot — AI 对话排队与额度调度器',
+    title: `QuotaPilot v${version}`,
     icon: assetPath('icon.png'),
     backgroundColor: '#F5F6F8',
     autoHideMenuBar: true,
@@ -174,6 +186,26 @@ function registerIpc() {
   ipcMain.handle('conv:refresh', async () => {
     await scheduler.refreshConversations();
     return scheduler.getSnapshotPayload();
+  });
+
+  ipcMain.handle('codex:open', (_, threadId) => openCodexThread(threadId));
+  ipcMain.handle('codex:progress', async (_, threadId, turnId) => {
+    try {
+      const conversation = await findCodexConversation(threadId);
+      if (!conversation?.rolloutPath || conversation.turnId !== turnId) return null;
+      return await latestProgress(conversation.rolloutPath, threadId, turnId);
+    } catch {
+      return null;
+    }
+  });
+  ipcMain.handle('codex:conclusion', async (_, threadId) => {
+    try {
+      const conversation = await findCodexConversation(threadId);
+      if (!conversation?.rolloutPath) return null;
+      return await latestConclusion(conversation.rolloutPath, threadId);
+    } catch {
+      return null;
+    }
   });
 
   ipcMain.handle('quota:togglePin', async (_, { pin, enabled }) => {
@@ -219,14 +251,18 @@ function registerIpc() {
 
   ipcMain.handle('queue:update', async (_, { key, patch, meta }) => {
     if (meta) store.ensureQueue(meta);
+    if (patch.paused === false && store.getQueue(key)?.items.some((item) => item.stopState)) {
+      return scheduler.getSnapshotPayload();
+    }
     const updated = store.updateQueue(key, patch);
+    if (patch.paused === true) scheduler.cancelQueueRun(key);
     scheduler.emitState();
     if (updated && !updated.paused) await scheduler.tick();
     return scheduler.getSnapshotPayload();
   });
 
   ipcMain.handle('queue:stopRun', (_, key) => {
-    const ok = scheduler.cancelQueueRun(key, 'queued');
+    const ok = scheduler.cancelQueueRun(key, 'queued', { retry: true });
     scheduler.emitState();
     return ok;
   });
@@ -329,6 +365,10 @@ function registerIpc() {
 app.whenReady().then(async () => {
   const dataDir = path.join(app.getPath('userData'), 'data');
   store = new Store(dataDir);
+  fs.writeFileSync(instanceFile, version);
+  app.once('will-quit', () => {
+    try { fs.unlinkSync(instanceFile); } catch {}
+  });
   scheduler = new Scheduler(store);
 
   registerIpc();

@@ -1,207 +1,177 @@
-const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
-const { listCodexConversations } = require('./conversations');
-
-const POLL_INTERVAL_MS = 2000;
-const START_TIMEOUT_MS = 45000;
-const POWERSHELL_TIMEOUT_MS = 15000;
-const QUOTA_ERROR_RE = /\b429\b|usage\s+limit|rate[\s_-]*limit|quota[\s_-]*(exceeded|exhausted|reached|limit)|out\s+of\s+(its\s+)?allowance|too\s+many\s+requests|resource[\s_-]*exhausted|额度用尽|已达上限|限流/i;
+const { findCodexConversation } = require('./conversations');
+const { monitorRollout } = require('./codex-rollout');
 
 const DESKTOP_DETECT_SCRIPT = String.raw`
-$found = $false
-try {
-  $processes = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }
-  foreach ($process in $processes) {
-    try {
-      if ($process.Path -and $process.Path -match 'OpenAI\.Codex') {
-        $found = $true
-        break
-      }
-    } catch {}
-  }
-} catch {}
-
-if (-not $found) {
-  try {
-    $process = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-      Where-Object { $_.ExecutablePath -and $_.ExecutablePath -match 'OpenAI\.Codex' } |
-      Select-Object -First 1
-    if ($process) {
-      $windowProcess = Get-Process -Id $process.ProcessId -ErrorAction SilentlyContinue
-      $found = $windowProcess -and $windowProcess.MainWindowHandle -ne 0
-    }
-  } catch {}
-}
-
-if ($found) { Write-Output 'QUOTAPILOT_CODEX_DESKTOP_READY' }
-else { Write-Output 'QUOTAPILOT_CODEX_DESKTOP_NOT_FOUND' }
+$process = Get-Process -Name ChatGPT,Codex -ErrorAction SilentlyContinue |
+  Where-Object {
+    $_.Path -match 'OpenAI\.Codex_' -and
+      ($_.MainWindowHandle -ne 0 -or $_.ProcessName -eq 'ChatGPT' -or $_.Path -match '\\app\\Codex\.exe$')
+  } |
+  Select-Object -First 1
+if ($process) { Write-Output 'READY' } else { Write-Output 'CLOSED' }
 `;
 
-const SEND_PROMPT_SCRIPT = String.raw`
+const COMPOSER_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
-public static class QuotaPilotUser32 {
+public static class QuotaPilotWindow {
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-  [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extraInfo);
-  [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extraInfo);
+  [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
 }
 '@
 
-$threadId = $env:QUOTAPILOT_THREAD_ID
-$promptBytes = [Convert]::FromBase64String($env:QUOTAPILOT_PROMPT_B64)
-$prompt = [Text.Encoding]::UTF8.GetString($promptBytes)
-$vkControl = 0x11
-$vkA = 0x41
-$vkV = 0x56
-$vkEnter = 0x0D
-$keyUp = 0x0002
-$mouseLeftDown = 0x0002
-$mouseLeftUp = 0x0004
+function Get-Controls($parent, $type) {
+  $condition = [System.Windows.Automation.PropertyCondition]::new(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty, $type
+  )
+  $parent.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
+}
 
-$process = $null
-try {
-  $process = Get-Process -ErrorAction SilentlyContinue |
-    Where-Object {
-      $_.MainWindowHandle -ne 0 -and $_.Path -and $_.Path -match 'OpenAI\.Codex'
-    } |
-    Select-Object -First 1
-} catch {}
-
-if (-not $process) {
-  try {
-    $cimProcess = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-      Where-Object { $_.ExecutablePath -and $_.ExecutablePath -match 'OpenAI\.Codex' } |
-      Select-Object -First 1
-    if ($cimProcess) {
-      $process = Get-Process -Id $cimProcess.ProcessId -ErrorAction SilentlyContinue
+function Get-ComposerText($edit) {
+  $pattern = $null
+  if ($edit.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$pattern)) {
+    $value = $pattern.DocumentRange.GetText(-1)
+    # Chromium can expose the accessible name as the text of an empty editor.
+    if ($value.Trim() -ceq $edit.Current.Name -and $edit.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
+      $value = $pattern.Current.Value
     }
-  } catch {}
-}
-
-if (-not $process -or $process.MainWindowHandle -eq 0) {
-  [Console]::Error.WriteLine('CODEX_DESKTOP_NOT_FOUND')
-  exit 10
-}
-
-$hwnd = [IntPtr]$process.MainWindowHandle
-[QuotaPilotUser32]::ShowWindow($hwnd, 9) | Out-Null
-[QuotaPilotUser32]::SetForegroundWindow($hwnd) | Out-Null
-Start-Sleep -Milliseconds 250
-
-$window = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-if (-not $window) {
-  [Console]::Error.WriteLine('CODEX_DESKTOP_WINDOW_NOT_FOUND')
-  exit 11
-}
-
-$editCondition = [System.Windows.Automation.PropertyCondition]::new(
-  [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-  [System.Windows.Automation.ControlType]::Edit
-)
-$edits = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $editCondition)
-$edit = $null
-for ($index = 0; $index -lt $edits.Count; $index++) {
-  $candidate = $edits.Item($index)
-  try {
-    if ($candidate.Current.ClassName -eq 'ProseMirror' -or $candidate.Current.Name -eq '和 Codex 一起工作') {
-      $edit = $candidate
-      break
-    }
-  } catch {}
-}
-if (-not $edit -and $edits.Count -eq 1) {
-  $edit = $edits.Item(0)
-}
-if (-not $edit) {
-  [Console]::Error.WriteLine('CODEX_DESKTOP_INPUT_NOT_FOUND')
-  exit 12
-}
-
-$originalClipboard = $null
-$hadTextClipboard = $false
-try {
-  if ([System.Windows.Forms.Clipboard]::ContainsText()) {
-    $originalClipboard = [System.Windows.Forms.Clipboard]::GetText()
-    $hadTextClipboard = $true
-  }
-} catch {}
-
-try {
-  $edit.SetFocus()
-} catch {}
-
-try {
-  $rect = $edit.Current.BoundingRectangle
-  if ($rect.Width -gt 0 -and $rect.Height -gt 0) {
-    [QuotaPilotUser32]::SetCursorPos(
-      [int]($rect.Left + ($rect.Width / 2)),
-      [int]($rect.Top + ($rect.Height / 2))
-    ) | Out-Null
-    [QuotaPilotUser32]::mouse_event($mouseLeftDown, 0, 0, 0, [UIntPtr]::Zero)
-    [QuotaPilotUser32]::mouse_event($mouseLeftUp, 0, 0, 0, [UIntPtr]::Zero)
-  }
-} catch {}
-
-Start-Sleep -Milliseconds 100
-[QuotaPilotUser32]::SetForegroundWindow($hwnd) | Out-Null
-[QuotaPilotUser32]::keybd_event($vkControl, 0, 0, [UIntPtr]::Zero)
-[QuotaPilotUser32]::keybd_event($vkA, 0, 0, [UIntPtr]::Zero)
-[QuotaPilotUser32]::keybd_event($vkA, 0, $keyUp, [UIntPtr]::Zero)
-[QuotaPilotUser32]::keybd_event($vkControl, 0, $keyUp, [UIntPtr]::Zero)
-
-[System.Windows.Forms.Clipboard]::SetText($prompt)
-[QuotaPilotUser32]::keybd_event($vkControl, 0, 0, [UIntPtr]::Zero)
-[QuotaPilotUser32]::keybd_event($vkV, 0, 0, [UIntPtr]::Zero)
-[QuotaPilotUser32]::keybd_event($vkV, 0, $keyUp, [UIntPtr]::Zero)
-[QuotaPilotUser32]::keybd_event($vkControl, 0, $keyUp, [UIntPtr]::Zero)
-Start-Sleep -Milliseconds 250
-[QuotaPilotUser32]::keybd_event($vkEnter, 0, 0, [UIntPtr]::Zero)
-[QuotaPilotUser32]::keybd_event($vkEnter, 0, $keyUp, [UIntPtr]::Zero)
-Start-Sleep -Milliseconds 150
-
-try {
-  if ($hadTextClipboard) {
-    [System.Windows.Forms.Clipboard]::SetText($originalClipboard)
   } else {
-    [System.Windows.Forms.Clipboard]::Clear()
+    $value = $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
   }
-} catch {}
-
-Write-Output ('QUOTAPILOT_CODEX_PROMPT_SENT ' + $threadId)
-`;
-
-const STOP_PROMPT_SCRIPT = String.raw`
-Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-public static class QuotaPilotStopUser32 {
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extraInfo);
+  ($value.Replace([string][char]0x200B, '') -replace '\r\n?', [char]10).Trim()
 }
-'@
 
-$process = $null
+function Test-ThreadDocument($candidate) {
+  if ($candidate.Current.IsOffscreen) { return $false }
+  $url = $candidate.GetCurrentPropertyValue([System.Windows.Automation.ValuePattern]::ValueProperty)
+  if ($url -match '/(?:threads?|local)/([0-9a-f-]{36})(?:[/?#]|$)') {
+    return $Matches[1] -eq $env:QUOTAPILOT_THREAD_ID
+  }
+  $name = $candidate.Current.Name.Trim()
+  return $name -ceq $env:QUOTAPILOT_TITLE -or $name -ceq ($env:QUOTAPILOT_TITLE + ' - Codex')
+}
+
+function Test-Target {
+  return [QuotaPilotWindow]::GetForegroundWindow() -eq $hwnd -and (Test-ThreadDocument $document)
+}
+
+function Confirm-Action($action) {
+  [Console]::WriteLine($action)
+  return [Console]::ReadLine() -ceq 'OK'
+}
+
+function Get-StopButtons($document) {
+  $stopLabel = '^(?:停止(?:生成|回复|响应|本轮对话|当前任务|当前回合)?|中断(?:当前回合|本轮对话)?|Stop(?: generating| response| task| turn| streaming)?|Interrupt(?: turn)?)\s*(?:[（(]?\s*(?:Esc(?:ape)?|⎋)\s*[）)]?)?$'
+  Get-Controls $document ([System.Windows.Automation.ControlType]::Button) |
+    Where-Object { ([string]$_.Current.Name).Trim() -match $stopLabel -and $_.Current.IsEnabled -and -not $_.Current.IsOffscreen }
+}
+
+$process = Get-Process -Name ChatGPT,Codex -ErrorAction SilentlyContinue |
+  Where-Object { $_.MainWindowHandle -ne 0 -and $_.Path -match 'OpenAI\.Codex_' } |
+  Select-Object -First 1
+if (-not $process) { exit 10 }
+$hwnd = [IntPtr]$process.MainWindowHandle
+if ([QuotaPilotWindow]::IsIconic($hwnd)) { [QuotaPilotWindow]::ShowWindow($hwnd, 9) | Out-Null }
+[QuotaPilotWindow]::SetForegroundWindow($hwnd) | Out-Null
+$root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+$deadline = [DateTime]::UtcNow.AddSeconds(7)
+do {
+  $documents = @(Get-Controls $root ([System.Windows.Automation.ControlType]::Document) |
+    Where-Object { Test-ThreadDocument $_ })
+  if ($documents.Count -eq 1) {
+    $document = $documents[0]
+    if ($env:QUOTAPILOT_ACTION -eq 'stop') { break }
+    $edits = @(Get-Controls $document ([System.Windows.Automation.ControlType]::Edit) |
+      Where-Object { $_.Current.ClassName -match '(^|\s)ProseMirror(\s|$)' -and $_.Current.IsEnabled -and -not $_.Current.IsOffscreen })
+    if ($edits.Count -eq 1) { break }
+  }
+  Start-Sleep -Milliseconds 200
+} while ([DateTime]::UtcNow -lt $deadline)
+if ($documents.Count -ne 1 -or -not (Test-Target)) { exit 11 }
+
+$stopButtons = @(Get-StopButtons $document)
+if ($env:QUOTAPILOT_ACTION -eq 'stop') {
+  # The document can become visible before the run controls have mounted.
+  if ($stopButtons.Count -eq 0) {
+    Start-Sleep -Milliseconds 300
+    if (-not (Test-Target)) { exit 11 }
+    $stopButtons = @(Get-StopButtons $document)
+  }
+  if ($stopButtons.Count -eq 1) {
+    $invoke = $null
+    if ($stopButtons[0].TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+      if (-not (Confirm-Action 'STOP') -or -not (Test-Target)) { exit 12 }
+      try {
+        $invoke.Invoke()
+        if (-not (Confirm-Action 'CLICKED')) { exit 0 }
+        Start-Sleep -Milliseconds 1100
+      } catch {}
+    }
+  }
+
+  # Only use Escape inside the verified, focused composer of the same turn.
+  if (-not (Confirm-Action 'CHECK') -or -not (Test-Target)) { exit 12 }
+  $edits = @(Get-Controls $document ([System.Windows.Automation.ControlType]::Edit) |
+    Where-Object { $_.Current.ClassName -match '(^|\s)ProseMirror(\s|$)' -and $_.Current.IsEnabled -and -not $_.Current.IsOffscreen })
+  if ($edits.Count -ne 1 -or (Get-ComposerText $edits[0])) { exit 13 }
+  $edits[0].SetFocus()
+  Start-Sleep -Milliseconds 80
+  if (-not (Confirm-Action 'ESCAPE') -or -not (Test-Target) -or -not $edits[0].Current.HasKeyboardFocus -or (Get-ComposerText $edits[0])) { exit 14 }
+  [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+  Write-Output 'ESCAPED'
+  exit 0
+}
+if ($stopButtons.Count) { exit 12 }
+if ($edits.Count -ne 1) { exit 11 }
+
+$edit = $edits[0]
+if (Get-ComposerText $edit) { exit 13 }
+if (-not (Confirm-Action 'PASTE')) { exit 14 }
+$edit.SetFocus()
+Start-Sleep -Milliseconds 100
+if (-not (Test-Target) -or -not $edit.Current.HasKeyboardFocus -or (Get-ComposerText $edit)) { exit 14 }
+$promptText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:QUOTAPILOT_PROMPT_B64))
+$clipboard = [System.Windows.Forms.Clipboard]::GetDataObject()
+$backup = [System.Windows.Forms.DataObject]::new()
+if ($clipboard) {
+  foreach ($format in $clipboard.GetFormats($false)) {
+    $data = $clipboard.GetData($format, $false)
+    if ($null -ne $data) { $backup.SetData($format, $false, $data) }
+  }
+}
+[System.Windows.Forms.Clipboard]::SetText($promptText)
+$sequence = [QuotaPilotWindow]::GetClipboardSequenceNumber()
 try {
-  $process = Get-Process -ErrorAction SilentlyContinue |
-    Where-Object {
-      $_.MainWindowHandle -ne 0 -and $_.Path -and $_.Path -match 'OpenAI\.Codex'
-    } |
-    Select-Object -First 1
-} catch {}
-if (-not $process) { exit 0 }
-
-[QuotaPilotStopUser32]::SetForegroundWindow([IntPtr]$process.MainWindowHandle) | Out-Null
-Start-Sleep -Milliseconds 50
-[QuotaPilotStopUser32]::keybd_event(0x1B, 0, 0, [UIntPtr]::Zero)
-[QuotaPilotStopUser32]::keybd_event(0x1B, 0, 0x0002, [UIntPtr]::Zero)
-Write-Output 'QUOTAPILOT_CODEX_PROMPT_STOP_SENT'
+  if (-not (Test-Target) -or -not $edit.Current.HasKeyboardFocus) { exit 14 }
+  [System.Windows.Forms.SendKeys]::SendWait('^v')
+  Start-Sleep -Milliseconds 280
+  if (-not (Test-Target) -or -not $edit.Current.HasKeyboardFocus) { exit 14 }
+  if ((Get-ComposerText $edit) -cne $promptText.Replace([string][char]13, '').Trim()) { exit 15 }
+} finally {
+  if ($sequence -eq [QuotaPilotWindow]::GetClipboardSequenceNumber()) {
+    if ($clipboard) { [System.Windows.Forms.Clipboard]::SetDataObject($backup, $true, 5, 50) }
+    else { [System.Windows.Forms.Clipboard]::Clear() }
+  }
+}
+if (-not (Confirm-Action 'SEND')) {
+  if ((Test-Target) -and $edit.Current.HasKeyboardFocus -and (Get-ComposerText $edit) -ceq $promptText.Replace([string][char]13, '').Trim()) {
+    [System.Windows.Forms.SendKeys]::SendWait('^z')
+  }
+  exit 14
+}
+if (-not (Test-Target) -or -not $edit.Current.HasKeyboardFocus -or (Get-ComposerText $edit) -cne $promptText.Replace([string][char]13, '').Trim()) { exit 14 }
+[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+Write-Output 'SENT'
 `;
 
 function getPowerShellPath() {
@@ -215,7 +185,7 @@ function encodePowerShell(script) {
   return Buffer.from(script, 'utf16le').toString('base64');
 }
 
-function runPowerShell(script, env = {}, timeoutMs = POWERSHELL_TIMEOUT_MS) {
+function runPowerShell(script, env = {}, confirmAction) {
   const executable = getPowerShellPath();
   if (!executable) {
     return Promise.resolve({ code: -1, stdout: '', stderr: 'Windows PowerShell is unavailable' });
@@ -250,7 +220,7 @@ function runPowerShell(script, env = {}, timeoutMs = POWERSHELL_TIMEOUT_MS) {
         ],
         {
           windowsHide: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
+          stdio: [confirmAction ? 'pipe' : 'ignore', 'pipe', 'pipe'],
           env: { ...process.env, ...env },
         }
       );
@@ -259,8 +229,19 @@ function runPowerShell(script, env = {}, timeoutMs = POWERSHELL_TIMEOUT_MS) {
       return;
     }
 
-    child.stdout.on('data', (chunk) => {
+    child.stdin?.on('error', () => finish(-1));
+    child.stdout.on('data', async (chunk) => {
       stdout += chunk.toString('utf8');
+      if (!confirmAction || !/^(PASTE|SEND|STOP|CLICKED|CHECK|ESCAPE)\r?\n$/.test(stdout)) return;
+      const action = stdout.trim();
+      stdout = '';
+      let ok = false;
+      try {
+        ok = await confirmAction(action);
+      } catch {
+        // Fail closed if the original thread can no longer be verified.
+      }
+      if (!settled) child.stdin.write(ok ? 'OK\n' : 'CANCEL\n');
     });
     child.stderr.on('data', (chunk) => {
       stderr += chunk.toString('utf8');
@@ -273,329 +254,152 @@ function runPowerShell(script, env = {}, timeoutMs = POWERSHELL_TIMEOUT_MS) {
         child.kill();
       } catch (_) {}
       finish(-1);
-    }, timeoutMs);
+    }, 15000);
   });
 }
 
 async function isCodexDesktopRunning() {
   if (process.platform !== 'win32') return false;
   const result = await runPowerShell(DESKTOP_DETECT_SCRIPT);
-  return result.code === 0 && result.stdout.includes('QUOTAPILOT_CODEX_DESKTOP_READY');
+  if (result.code !== 0 || !/^(CLOSED|READY)$/.test(result.stdout.trim())) {
+    throw new Error('无法确认 Codex 桌面端状态，请核对后重试。');
+  }
+  return result.stdout.trim() === 'READY';
 }
 
 async function openCodexThread(threadId) {
-  const uri = `codex://threads/${encodeURIComponent(String(threadId))}`;
+  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(threadId)) return false;
   try {
     const { shell } = require('electron');
-    if (shell && typeof shell.openExternal === 'function') {
-      await shell.openExternal(uri);
-      return true;
-    }
-  } catch (_) {}
+    await shell.openExternal('codex://threads/' + threadId);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
-  if (process.platform !== 'win32') return false;
-  return new Promise((resolve) => {
-    const child = spawn('cmd.exe', ['/d', '/s', '/c', `start "" "${uri}"`], {
-      windowsHide: true,
-      stdio: 'ignore',
-    });
-    child.once('error', () => resolve(false));
-    child.once('close', (code) => resolve(code === 0));
+async function sendPromptToCodexDesktop(threadId, title, promptText, confirmAction) {
+  const result = await runPowerShell(COMPOSER_SCRIPT, {
+    QUOTAPILOT_ACTION: 'send',
+    QUOTAPILOT_THREAD_ID: threadId,
+    QUOTAPILOT_TITLE: title,
+    QUOTAPILOT_PROMPT_B64: Buffer.from(promptText, 'utf8').toString('base64'),
+  }, confirmAction);
+  if (result.code === 0 && result.stdout.includes('SENT')) return;
+  const messages = {
+    10: 'Codex 窗口已关闭，请重试。',
+    11: '未能核对原对话标题或输入框，请打开原对话后重试。',
+    12: '原对话仍在运行，请等它完成后重试。',
+    13: '原对话有未发送的草稿，请处理后重试。',
+    14: '输入焦点已改变，请核对原对话。',
+    15: '粘贴内容与排队指令不符，请检查原对话输入框。',
+  };
+  throw new Error(messages[result.code] || '桌面端发送结果待确认，请核对原对话后再试。');
+}
+
+async function stopDesktopTurn(threadId, turnId, monitor, onLog) {
+  const target = await findCodexConversation(threadId);
+  if (!monitor.isActive() || target?.turnId !== turnId || target.turnType !== 'task_started') return;
+  if (!(await openCodexThread(threadId))) return;
+  const result = await runPowerShell(COMPOSER_SCRIPT, {
+    QUOTAPILOT_ACTION: 'stop',
+    QUOTAPILOT_THREAD_ID: threadId,
+    QUOTAPILOT_TITLE: target.windowTitle || target.title,
+  }, async (action) => {
+    if (action === 'CLICKED') onLog('info', '已点击 Codex 停止按钮，等待回执。');
+    if (!monitor.isActive()) return false;
+    const current = await findCodexConversation(threadId);
+    return current?.turnId === turnId && current.turnType === 'task_started' &&
+      current.rolloutPath === target.rolloutPath && monitor.isActive();
   });
+  if (result.stdout.includes('ESCAPED')) {
+    onLog('info', '已在原对话发送 Esc，等待回执。');
+  } else if (result.code && monitor.isActive()) {
+    const reason = { 10: '未找到窗口', 11: '窗口或对话已切换', 12: '未能核对回合', 13: '输入框不可用或有草稿', 14: '焦点已改变' };
+    onLog('warn', '停止请求未确认 · ' + (reason[result.code] || '窗口操作失败'));
+  }
 }
 
-async function sendPromptToCodexDesktop(threadId, promptText) {
-  if (process.platform !== 'win32') {
-    return { ok: false, safeToFallback: true, error: 'Codex 桌面端直发仅支持 Windows' };
-  }
+function createCodexDesktopTask({ threadId, title, promptText, onLog, onAccepted, onTransport, onProgress, onStopUnconfirmed, canSubmit }) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  let monitor;
+  let targetTitle;
+  let acceptedTurnId;
+  let stopping = false;
 
-  const env = {
-    QUOTAPILOT_THREAD_ID: String(threadId),
-    QUOTAPILOT_PROMPT_B64: Buffer.from(String(promptText), 'utf8').toString('base64'),
-  };
-
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const result = await runPowerShell(SEND_PROMPT_SCRIPT, env);
-    if (result.code === 0 && result.stdout.includes('QUOTAPILOT_CODEX_PROMPT_SENT')) {
-      return { ok: true };
+  // Keep the original watcher alive until Codex reports a terminal event.
+  // UIA success alone does not prove the request interrupted the turn.
+  async function stopIfActive() {
+    if (stopping || !acceptedTurnId || !monitor?.isActive()) return;
+    stopping = true;
+    try {
+      await stopDesktopTurn(threadId, acceptedTurnId, monitor, onLog);
+      if (monitor.isActive()) {
+        await Promise.race([monitor.promise, new Promise((resolve) => setTimeout(resolve, 2500))]);
+      }
+    } catch {
+      onLog('warn', '无法核对原对话的停止请求。');
+    } finally {
+      stopping = false;
+      if (monitor.isActive()) onStopUnconfirmed?.();
     }
-    if (attempt < 2) await delay(1000);
-
-    const diagnostic = `${result.stdout}\n${result.stderr}`;
-    if (/CODEX_DESKTOP_(NOT_FOUND|WINDOW_NOT_FOUND|INPUT_NOT_FOUND)/.test(diagnostic)) {
-      return { ok: false, safeToFallback: true, error: '未能定位 Codex 桌面端原窗口的 ProseMirror 输入框' };
-    }
   }
+  const stopped = { mode: 'result', result: { ok: false, cancelled: true, sessionId: threadId } };
 
-  return { ok: false, safeToFallback: false, error: 'Codex 桌面端发送结果不确定，为避免重复发送已停止本次任务' };
-}
+  const promise = (async () => {
+    const running = await isCodexDesktopRunning();
+    if (signal.aborted) return stopped;
+    if (!running) return { mode: 'fallback', reason: 'Codex 桌面端未打开' };
+    onTransport?.('desktop');
 
-function sendStopToCodexDesktop() {
-  if (process.platform !== 'win32') return;
-  runPowerShell(STOP_PROMPT_SCRIPT, {}, 5000).catch(() => {});
-}
+    const conversation = await findCodexConversation(threadId);
+    if (signal.aborted) return stopped;
+    if (!conversation?.rolloutPath) throw new Error('无法定位原对话的记录文件，请刷新对话列表。');
+    if (conversation.externalBusy) throw new Error('原对话正在生成回复，请稍后重试。');
+    targetTitle = conversation.windowTitle || conversation.title || title;
+    onLog('info', '正在打开 Codex 原对话…');
+    if (!(await openCodexThread(threadId))) throw new Error('打开 Codex 原对话失败，请检查桌面端。');
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    if (signal.aborted) return stopped;
 
-async function resolveRolloutPath(threadId, currentPath) {
-  if (currentPath) return currentPath;
-  try {
-    const conversations = await listCodexConversations(200);
-    const conversation = conversations.find((entry) => entry.id === String(threadId));
-    return conversation?.rolloutPath || '';
-  } catch (_) {
-    return '';
-  }
-}
-
-function readRolloutChunk(rolloutPath, offset) {
-  if (!rolloutPath || !fs.existsSync(rolloutPath)) return { text: '', offset };
-  try {
-    const data = fs.readFileSync(rolloutPath);
-    const start = Math.min(Math.max(0, offset), data.length);
-    return { text: data.subarray(start).toString('utf8'), offset: data.length };
-  } catch (_) {
-    return { text: '', offset };
-  }
-}
-
-function extractEventPayload(obj) {
-  if (!obj || typeof obj !== 'object') return null;
-  if (obj.type === 'event_msg' && obj.payload && typeof obj.payload === 'object') return obj.payload;
-  return obj;
-}
-
-function extractAssistantText(obj, payload) {
-  const candidates = [
-    payload?.last_agent_message,
-    obj?.last_agent_message,
-    obj?.item?.text,
-    obj?.item?.content,
-    obj?.text,
-    obj?.message,
-  ];
-  for (const candidate of candidates) {
-    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
-  }
-  return '';
-}
-
-function monitorRollout(rolloutPath, onLog, onAssistantMessage) {
-  let offset = 0;
-  try {
-    if (rolloutPath && fs.existsSync(rolloutPath)) offset = fs.statSync(rolloutPath).size;
-  } catch (_) {}
-
-  let started = false;
-  let cancelled = false;
-  let settled = false;
-  let timer = null;
-  let startTimer = null;
-  let resolvePromise = null;
-  let lastError = '';
-  let lastMessage = '';
-  let pendingLine = '';
-
-  const promise = new Promise((resolve) => {
-    resolvePromise = resolve;
-  });
-
-  const finish = (result) => {
-    if (settled) return;
-    settled = true;
-    if (timer) clearInterval(timer);
-    if (startTimer) clearTimeout(startTimer);
-    resolvePromise(result);
-  };
-
-  const poll = () => {
-    const chunk = readRolloutChunk(rolloutPath, offset);
-    offset = chunk.offset;
-    if (!chunk.text) return;
-
-    const lines = `${pendingLine}${chunk.text}`.split(/\r?\n/);
-    pendingLine = lines.pop() || '';
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      if (QUOTA_ERROR_RE.test(trimmed)) {
-        lastError = trimmed;
-      }
-
-      let obj = null;
-      try {
-        obj = JSON.parse(trimmed);
-      } catch (_) {
-        continue;
-      }
-      const payload = extractEventPayload(obj);
-      if (!payload) continue;
-
-      if (payload.type === 'task_started') {
-        started = true;
-        onLog('info', 'Codex 桌面端已确认接收原窗口指令');
-      }
-
-      const assistantText = extractAssistantText(obj, payload);
-      if (assistantText) {
-        lastMessage = assistantText;
-        onAssistantMessage(assistantText);
-      }
-
-      if (payload.type === 'task_complete' && started) {
-        const rawLastAgentMessage = payload.last_agent_message;
-        const emptyLastAgentMessage =
-          rawLastAgentMessage === null ||
-          (typeof rawLastAgentMessage === 'string' && rawLastAgentMessage.trim() === '');
-        const quotaExhausted = Boolean(lastError) || emptyLastAgentMessage;
-        finish({
-          ok: !quotaExhausted,
-          cancelled: false,
-          quotaExhausted,
-          writerConflict: false,
-          exitCode: 0,
-          sessionId: null,
-          lastError: quotaExhausted ? lastError || 'Codex 桌面端回合结束时未返回消息，可能触发 429 或额度上限' : null,
-          lastMessage,
-        });
-        return;
-      }
-    }
-  };
-
-  timer = setInterval(poll, POLL_INTERVAL_MS);
-  startTimer = setTimeout(() => {
-    if (started || settled) return;
-    finish({
-      ok: false,
-      cancelled: false,
-      quotaExhausted: false,
-      writerConflict: false,
-      exitCode: -1,
-      sessionId: null,
-      lastError: '已提交到 Codex 桌面端，但 45 秒内没有观察到新的 task_started 事件',
-      lastMessage,
-    });
-  }, START_TIMEOUT_MS);
-
-  return {
-    promise,
-    cancel() {
-      if (settled) return;
-      cancelled = true;
-      sendStopToCodexDesktop();
-      finish({
-        ok: false,
-        cancelled: true,
-        quotaExhausted: false,
-        writerConflict: false,
-        exitCode: null,
-        sessionId: null,
-        lastError: '已停止 Codex 桌面端当前指令',
-        lastMessage,
+    await sendPromptToCodexDesktop(threadId, targetTitle, promptText, async (action) => {
+      if (signal.aborted || canSubmit?.() === false) return false;
+      if (action === 'PASTE') return true;
+      const current = await findCodexConversation(threadId);
+      if (signal.aborted || canSubmit?.() === false || !current || current.externalBusy ||
+          current.rolloutPath !== conversation.rolloutPath || current.turnId !== conversation.turnId) return false;
+      // Take the offset just before Enter, after the paste and clipboard restore.
+      monitor = monitorRollout(current.rolloutPath, {
+        threadId,
+        promptText,
+        onProgress,
+        onAccepted: (turnId) => {
+          acceptedTurnId = turnId;
+          onAccepted?.(turnId);
+          if (signal.aborted) return queueMicrotask(stopIfActive);
+          onLog('info', 'Codex 原对话已收到指令，等待最终回复。');
+        },
       });
-    },
-  };
-}
-
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function createCodexDesktopTask({
-  threadId,
-  rolloutPath,
-  promptText,
-  onLog,
-  onAssistantMessage,
-}) {
-  let cancelled = false;
-  let currentMonitor = null;
-  let settled = false;
-  let resolvePromise = null;
-
-  const promise = new Promise((resolve) => {
-    resolvePromise = resolve;
-  });
-
-  const finish = (result) => {
-    if (settled) return;
-    settled = true;
-    resolvePromise(result);
-  };
-
-  (async () => {
-    if (cancelled) {
-      finish({ mode: 'result', result: { ok: false, cancelled: true, quotaExhausted: false, writerConflict: false, exitCode: null, sessionId: threadId, lastError: '已停止', lastMessage: '' } });
-      return;
-    }
-
-    if (!threadId || !(await isCodexDesktopRunning())) {
-      finish({ mode: 'fallback', reason: 'Codex 桌面端未打开或没有可用窗口' });
-      return;
-    }
-
-    onLog('info', '检测到 Codex 桌面端，正在切换到原对话窗口...');
-    await openCodexThread(threadId);
-    await delay(800);
-    if (cancelled) {
-      finish({ mode: 'result', result: { ok: false, cancelled: true, quotaExhausted: false, writerConflict: false, exitCode: null, sessionId: threadId, lastError: '已停止', lastMessage: '' } });
-      return;
-    }
-
-    const targetRolloutPath = await resolveRolloutPath(threadId, rolloutPath);
-    if (!targetRolloutPath) {
-      finish({ mode: 'fallback', reason: '无法定位该 Codex 对话的 rollout 文件，回退到 CLI' });
-      return;
-    }
-
-    currentMonitor = monitorRollout(targetRolloutPath, onLog, onAssistantMessage);
-    const sent = await sendPromptToCodexDesktop(threadId, promptText);
-    if (!sent.ok) {
-      currentMonitor.cancel();
-      if (sent.safeToFallback) {
-        finish({ mode: 'fallback', reason: sent.error || 'Codex 桌面端原窗口发送失败' });
-      } else {
-        finish({
-          mode: 'result',
-          result: {
-            ok: false,
-            cancelled: false,
-            quotaExhausted: false,
-            writerConflict: false,
-            exitCode: -1,
-            sessionId: threadId,
-            lastError: sent.error || 'Codex 桌面端发送结果不确定，为避免重复发送已停止本次任务',
-            lastMessage: '',
-          },
-        });
-      }
-      return;
-    }
-
-    onLog('info', '指令已粘贴并发送到 Codex 桌面端原窗口，等待 rollout 完成事件...');
-    if (cancelled) currentMonitor.cancel();
-    const result = await currentMonitor.promise;
-    finish({ mode: 'result', result });
+      return true;
+    });
+    const result = await monitor.promise;
+    if (result.aborted) onLog('info', '已收到 Codex 原对话的中断回执。');
+    return { mode: 'result', result };
   })().catch((error) => {
-    finish({ mode: 'fallback', reason: error.message || 'Codex 桌面端直发异常' });
+    monitor?.cancel();
+    if (signal.aborted && !monitor) return stopped;
+    return { mode: 'result', result: { ok: false, sessionId: threadId, lastError: error.message } };
   });
 
   return {
     promise,
     cancel() {
-      cancelled = true;
-      if (currentMonitor) {
-        currentMonitor.cancel();
-      } else if (!settled) {
-        finish({ mode: 'result', result: { ok: false, cancelled: true, quotaExhausted: false, writerConflict: false, exitCode: null, sessionId: threadId, lastError: '已停止', lastMessage: '' } });
-      }
+      controller.abort();
+      // If Enter is in flight, onAccepted will stop only the verified turn.
+      stopIfActive();
     },
   };
 }
 
-module.exports = {
-  createCodexDesktopTask,
-  isCodexDesktopRunning,
-  monitorRollout,
-  sendPromptToCodexDesktop,
-};
+module.exports = { createCodexDesktopTask, isCodexDesktopRunning, monitorRollout, openCodexThread };

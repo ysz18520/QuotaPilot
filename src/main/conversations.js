@@ -2,6 +2,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
+const { lastTurnEvent } = require('./codex-rollout');
 
 function cleanWinPath(p) {
   if (!p) return '';
@@ -22,53 +23,33 @@ function fileUriToWinPath(uri) {
   }
 }
 
-function inspectCodexRolloutStatus(rolloutPath) {
-  const clean = cleanWinPath(rolloutPath);
-  if (!clean || !fs.existsSync(clean)) {
-    return { externalBusy: false, needsContinue: false, lastTurnAt: null };
-  }
+const statusCache = new Map();
+
+async function inspectCodexRolloutStatus(rolloutPath) {
+  const file = cleanWinPath(rolloutPath);
   try {
-    const stat = fs.statSync(clean);
-    const readSize = Math.min(stat.size, 32768);
-    const fd = fs.openSync(clean, 'r');
-    const buf = Buffer.alloc(readSize);
-    fs.readSync(fd, buf, 0, readSize, stat.size - readSize);
-    fs.closeSync(fd);
-
-    const lines = buf.toString('utf8').split(/\r?\n/).filter(Boolean);
-    let lastStartedIdx = -1;
-    let lastCompletedIdx = -1;
-    let lastCompleteObj = null;
-
-    for (let i = 0; i < lines.length; i++) {
-      const l = lines[i];
-      if (!l.startsWith('{')) continue;
-      try {
-        const obj = JSON.parse(l);
-        if (obj.type === 'event_msg' && obj.payload && typeof obj.payload === 'object') {
-          if (obj.payload.type === 'task_started') {
-            lastStartedIdx = i;
-          } else if (obj.payload.type === 'task_complete') {
-            lastCompletedIdx = i;
-            lastCompleteObj = obj.payload;
-          }
-        }
-      } catch (_) {}
+    const stat = await fs.promises.stat(file);
+    let entry = statusCache.get(file);
+    if (!entry || entry.size !== stat.size || entry.mtimeMs !== stat.mtimeMs) {
+      const event = await lastTurnEvent(file, stat.size);
+      entry = {
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        type: event?.type,
+        turnId: event?.turn_id,
+        needsContinue: event?.type === 'task_complete' && Boolean(event.error || !event.last_agent_message),
+      };
+      if (statusCache.size >= 200) statusCache.delete(statusCache.keys().next().value);
+      statusCache.set(file, entry);
     }
-
-    const recentWrite = Date.now() - stat.mtimeMs < 10 * 60 * 1000;
-    const externalBusy = lastStartedIdx > lastCompletedIdx && recentWrite;
-    const needsContinue =
-      !externalBusy &&
-      lastCompleteObj !== null &&
-      (lastCompleteObj.last_agent_message === null || lastCompleteObj.last_agent_message === '');
-
     return {
-      externalBusy,
-      needsContinue,
+      externalBusy: entry.type === 'task_started' && Date.now() - stat.mtimeMs < 10 * 60 * 1000,
+      needsContinue: entry.needsContinue,
       lastTurnAt: new Date(stat.mtimeMs).toISOString(),
+      turnId: entry.turnId,
+      turnType: entry.type,
     };
-  } catch (_) {
+  } catch {
     return { externalBusy: false, needsContinue: false, lastTurnAt: null };
   }
 }
@@ -103,14 +84,14 @@ function readAntigravityAnnotations() {
   return map;
 }
 
-function normalizeCodexRow(r) {
+async function normalizeCodexRow(r) {
   const id = String(r.id || '').trim();
   const rawTitle = String(r.title || '').replace(/\s+/g, ' ').trim();
   const customName = String(r.name || '').trim();
   const displayName = customName || rawTitle.slice(0, 56) || id;
   const updatedSec = Number(r.updated_at) || 0;
   const updatedMs = Number(r.updated_at_ms) || (updatedSec > 1e12 ? updatedSec : updatedSec * 1000);
-  const status = inspectCodexRolloutStatus(r.rollout_path);
+  const status = await inspectCodexRolloutStatus(r.rollout_path);
   const isPinned = Boolean(r.is_pinned) || Boolean(r.is_section_pinned);
   const pinOrder = r.section_position !== null && r.section_position !== undefined ? Number(r.section_position) : Number.MAX_SAFE_INTEGER;
 
@@ -127,6 +108,9 @@ function normalizeCodexRow(r) {
     pinOrder,
     externalBusy: status.externalBusy,
     needsContinue: status.needsContinue,
+    lastTurnAt: status.lastTurnAt,
+    turnId: status.turnId,
+    turnType: status.turnType,
   };
 }
 
@@ -233,6 +217,20 @@ async function querySqliteReadOnly(dbPath, sql, params = []) {
   }
 }
 
+async function findCodexConversation(threadId) {
+  const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+  const dbPath = path.join(codexHome, 'state_5.sqlite');
+  const [row] = await querySqliteReadOnly(
+    dbPath,
+    'SELECT id, name, title, cwd, rollout_path FROM threads WHERE id = ? LIMIT 1',
+    [threadId]
+  );
+  if (!row) return null;
+  const conversation = await normalizeCodexRow(row);
+  conversation.windowTitle = String(row.name || row.title || conversation.title).trim();
+  return conversation;
+}
+
 async function listCodexConversations(limit = 100) {
   const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
   const dbPath = path.join(codexHome, 'state_5.sqlite');
@@ -253,7 +251,7 @@ async function listCodexConversations(limit = 100) {
   `;
   try {
     const rows = await querySqliteReadOnly(dbPath, sql, [limit]);
-    return rows.map(normalizeCodexRow);
+    return await Promise.all(rows.map(normalizeCodexRow));
   } catch (_) {
     return [];
   }
@@ -286,16 +284,12 @@ async function listAntigravityConversations(limit = 100) {
 async function isConversationExternallyBusy(executor, threadId, rolloutPath) {
   if (!threadId) return false;
   if (executor === 'codex') {
-    if (rolloutPath) {
-      return inspectCodexRolloutStatus(rolloutPath).externalBusy;
+    if (rolloutPath && path.basename(rolloutPath).endsWith(`-${threadId}.jsonl`)) {
+      return (await inspectCodexRolloutStatus(rolloutPath)).externalBusy;
     }
-    const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
-    const dbPath = path.join(codexHome, 'state_5.sqlite');
     try {
-      const rows = await querySqliteReadOnly(dbPath, 'SELECT rollout_path FROM threads WHERE id = ? LIMIT 1', [threadId]);
-      if (rows.length > 0 && rows[0].rollout_path) {
-        return inspectCodexRolloutStatus(rows[0].rollout_path).externalBusy;
-      }
+      const conversation = await findCodexConversation(threadId);
+      return Boolean(conversation?.externalBusy);
     } catch (_) {}
     return false;
   }
@@ -317,6 +311,7 @@ async function isConversationExternallyBusy(executor, threadId, rolloutPath) {
 }
 
 module.exports = {
+  findCodexConversation,
   listCodexConversations,
   listAntigravityConversations,
   inspectCodexRolloutStatus,

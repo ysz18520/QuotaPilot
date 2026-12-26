@@ -1,7 +1,7 @@
 {
   "name": "quota-pilot",
   "productName": "QuotaPilot",
-  "version": "1.0.1",
+  "version": "1.0.3",
   "description": "额度感知型 Codex & Antigravity 自动任务调度器（无缝联动 Magpie）",
   "main": "src/main/main.js",
   "scripts": {

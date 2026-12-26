@@ -15,7 +15,7 @@
           <span class="brand-glyph"></span>
           <h1>QuotaPilot</h1>
         </div>
-        <span class="mutex-badge" title="单实例互斥锁已生效">单实例锁</span>
+        <span class="mutex-badge" id="app-version"></span>
       </div>
 
       <!-- Compact Magpie Pool Summary (click to open Pool & Mode tab) -->
@@ -63,7 +63,7 @@
         </nav>
 
         <div class="topbar-actions">
-          <button class="btn-stop-all" id="btn-emergency-stop" title="紧急刹车：立即终止正在执行的指令并退回队首，同时关闭自动排队">一键急停</button>
+          <button class="btn-stop-all" id="btn-emergency-stop" title="关闭自动排队并请求停止所有运行中的指令">一键急停</button>
           <label class="scheduler-switch" title="总闸门：开启后按规则自动排队发送；关闭后不再发新指令（不打断当前正在跑的这条）">
             <input type="checkbox" id="toggle-scheduler" checked />
             <span class="switch-track"></span>
@@ -101,6 +101,8 @@
                 </div>
               </div>
               <div class="conv-head-actions">
+                <button class="btn-ghost btn-sm" id="btn-open-legacy" hidden>旧分支</button>
+                <button class="btn-ghost btn-sm" id="btn-open-codex" hidden>原对话 ↗</button>
                 <button class="btn-ghost btn-sm" id="btn-open-conv-dir">目录</button>
                 <button class="btn-ghost btn-sm" id="btn-toggle-conv-pause">暂停</button>
                 <button class="btn-ghost btn-sm" id="btn-conv-options">参数</button>
@@ -144,6 +146,21 @@
 
             <!-- Sequential Queue Items -->
             <div class="queue-scroll" id="queue-scroll">
+              <section class="conclusion progress" id="progress" aria-live="polite" hidden>
+                <div class="conclusion-head">
+                  <strong id="progress-label">最新进度</strong>
+                  <time class="mono-num" id="progress-time"></time>
+                </div>
+                <div class="conclusion-text" id="progress-text"></div>
+              </section>
+              <section class="conclusion" id="conclusion" aria-live="polite" hidden>
+                <div class="conclusion-head">
+                  <strong>最近结论</strong>
+                  <time class="mono-num" id="conclusion-time"></time>
+                  <button type="button" id="btn-expand-conclusion" aria-controls="conclusion-text" aria-expanded="false" hidden>展开</button>
+                </div>
+                <div class="conclusion-text" id="conclusion-text"></div>
+              </section>
               <div class="queue-items" id="queue-items"></div>
 
               <details class="done-drawer" id="done-drawer" hidden>
@@ -368,7 +385,6 @@
 
         <div class="tune-checks" style="margin-bottom: 12px;">
           <label class="inline-check"><input type="checkbox" id="set-ignore-free" /> 忽略 Free 主账号</label>
-          <label class="inline-check"><input type="checkbox" id="set-auto-fork" /> 桌面端锁定时自动分叉续跑</label>
           <label class="inline-check"><input type="checkbox" id="set-minimize-tray" /> 关闭最小化到托盘</label>
           <label class="inline-check"><input type="checkbox" id="set-notifications" /> 桌面通知</label>
         </div>

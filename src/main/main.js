@@ -211,7 +211,7 @@ function registerIpc() {
   });
 
   ipcMain.handle('conv:deleteVirtual', (_, key) => {
-    scheduler.cancelQueueRun(key, 'queued');
+    scheduler.cancelQueueRun(key, 'queued', { pauseQueue: false });
     const ok = store.deleteVirtualQueue(key);
     scheduler.emitState();
     return ok;
@@ -250,7 +250,7 @@ function registerIpc() {
     if (q) {
       const target = q.items.find((i) => i.id === itemId);
       if (target && target.status === 'running') {
-        scheduler.cancelQueueRun(key, 'queued');
+        scheduler.cancelQueueRun(key, 'queued', { pauseQueue: false });
       }
     }
     store.removeItem(key, itemId);

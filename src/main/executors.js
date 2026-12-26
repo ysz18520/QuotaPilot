@@ -1,6 +1,7 @@
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const { createCodexDesktopTask } = require('./codex-desktop');
 
 const QUOTA_ERROR_PATTERNS = [
   /\b429\b/i,
@@ -30,17 +31,36 @@ function isWriterConflictText(text) {
 }
 
 function killProcessTree(pid) {
-  if (!pid) return;
-  try {
-    if (process.platform === 'win32') {
-      spawn('taskkill', ['/pid', String(pid), '/t', '/f'], {
+  if (!pid) return Promise.resolve();
+  if (process.platform !== 'win32') {
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch (_) {}
+    return Promise.resolve();
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve();
+    };
+
+    try {
+      const killer = spawn('taskkill', ['/pid', String(pid), '/t', '/f'], {
         windowsHide: true,
         stdio: 'ignore',
       });
-    } else {
-      process.kill(pid, 'SIGTERM');
+      killer.once('error', finish);
+      killer.once('close', finish);
+      timer = setTimeout(finish, 1200);
+    } catch (_) {
+      finish();
     }
-  } catch (_) {}
+  });
 }
 
 function quoteCmdArg(arg) {
@@ -196,7 +216,7 @@ function buildAntigravityArgs(task, settings, useResumeSession) {
   return args;
 }
 
-function executeTask({
+function createCliTask({
   task,
   settings,
   useResumeSession,
@@ -221,12 +241,23 @@ function executeTask({
   let lastErrorText = '';
   let lastAssistantText = '';
   let capturedSessionId = useForkSession ? null : task.sessionId || null;
+  let settled = false;
+  let cancelTimer = null;
+  let resolvePromise = null;
+
+  const finish = (result) => {
+    if (settled) return;
+    settled = true;
+    if (cancelTimer) clearTimeout(cancelTimer);
+    resolvePromise(result);
+  };
 
   onLog('info', `启动命令: ${path.basename(binPath)} ${args.join(' ')}`);
   onLog('info', `工作目录: ${workDir}${turnLabel ? ` · ${turnLabel}` : ''}`);
   onLog('dim', `发送指令: ${String(promptText).slice(0, 220)}${String(promptText).length > 220 ? '...' : ''}`);
 
   const promise = new Promise((resolve) => {
+    resolvePromise = resolve;
     try {
       child = spawnCli(binPath, args, {
         cwd: workDir,
@@ -241,7 +272,7 @@ function executeTask({
     } catch (err) {
       const msg = `启动执行器失败: ${err.message}`;
       onLog('error', msg);
-      resolve({
+      finish({
         ok: false,
         cancelled: false,
         quotaExhausted: false,
@@ -347,7 +378,7 @@ function executeTask({
           : `进程非正常退出，退出码: ${code}`;
       }
 
-      resolve({
+      finish({
         ok,
         cancelled,
         quotaExhausted: detectedQuotaError,
@@ -370,11 +401,106 @@ function executeTask({
   return {
     promise,
     cancel() {
+      if (cancelled) return;
       cancelled = true;
       if (child && child.pid) {
         onLog('warn', '正在终止任务进程树...');
-        killProcessTree(child.pid);
+        try {
+          child.stdin?.destroy();
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+        } catch (_) {}
+        killProcessTree(child.pid).finally(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch (_) {}
+        });
+        cancelTimer = setTimeout(() => {
+          finish({
+            ok: false,
+            cancelled: true,
+            quotaExhausted: false,
+            writerConflict: false,
+            exitCode: null,
+            sessionId: capturedSessionId,
+            lastError: '已停止，进程清理超时但调度状态已释放',
+            lastMessage: lastAssistantText,
+          });
+        }, 1500);
       }
+    },
+  };
+}
+
+function cancelledTaskResult(sessionId) {
+  return {
+    ok: false,
+    cancelled: true,
+    quotaExhausted: false,
+    writerConflict: false,
+    exitCode: null,
+    sessionId: sessionId || null,
+    lastError: '已停止当前指令',
+    lastMessage: '',
+  };
+}
+
+function executeTask(options) {
+  const {
+    task,
+    settings,
+    useResumeSession,
+    useForkSession = false,
+    promptText,
+    turnLabel,
+    onLog,
+    onSessionId,
+    onAssistantMessage,
+  } = options;
+
+  let cancelled = false;
+  let currentHandle = null;
+
+  const promise = (async () => {
+    const canUseDesktop =
+      task.executor === 'codex' &&
+      useResumeSession &&
+      !useForkSession &&
+      settings.codexDesktopDirectSend !== false &&
+      Boolean(task.sessionId);
+
+    if (canUseDesktop) {
+      const desktopHandle = createCodexDesktopTask({
+        threadId: task.sessionId,
+        rolloutPath: task.rolloutPath,
+        promptText,
+        onLog,
+        onAssistantMessage,
+      });
+      currentHandle = desktopHandle;
+      if (cancelled) desktopHandle.cancel();
+      const desktopResult = await desktopHandle.promise;
+
+      if (desktopResult.mode === 'result') {
+        return desktopResult.result;
+      }
+      if (cancelled) return cancelledTaskResult(task.sessionId);
+      onLog('warn', `${desktopResult.reason || 'Codex 桌面端直发不可用'}，回退到 codex exec resume`);
+    }
+
+    if (cancelled) return cancelledTaskResult(task.sessionId);
+    const cliHandle = createCliTask(options);
+    currentHandle = cliHandle;
+    if (cancelled) cliHandle.cancel();
+    return cliHandle.promise;
+  })();
+
+  return {
+    promise,
+    cancel() {
+      if (cancelled) return;
+      cancelled = true;
+      if (currentHandle) currentHandle.cancel();
     },
   };
 }

@@ -200,17 +200,33 @@ class Scheduler extends EventEmitter {
     return { stoppedCount };
   }
 
-  cancelQueueRun(queueKey, targetStatus = 'queued') {
+  cancelQueueRun(queueKey, targetStatus = 'queued', { pauseQueue = true } = {}) {
     const q = this.store.getQueue(queueKey);
     if (!q) return false;
+
+    if (pauseQueue && !q.paused) {
+      this.store.updateQueue(queueKey, { paused: true });
+    }
+
     const run = this.activeRuns.get(q.executor);
     if (run && run.queueKey === queueKey) {
       run.targetStatus = targetStatus;
-      run.stopReason = '已手动停止当前指令';
+      run.stopReason = pauseQueue ? '已手动停止当前指令，队列已暂停' : '已手动停止当前指令';
+      const current = this.store.getQueue(queueKey);
+      const runningItem = current?.items.find((item) => item.id === run.itemId);
+      if (runningItem?.status === 'running') {
+        this.store.updateItem(queueKey, run.itemId, {
+          status: targetStatus,
+          lastError: run.stopReason,
+        });
+      }
       run.handle.cancel();
+      this.emitState();
       return true;
     }
-    return false;
+
+    if (pauseQueue) this.emitState();
+    return Boolean(pauseQueue);
   }
 
   schedulePrecisionWake(targetMs) {
@@ -471,8 +487,10 @@ class Scheduler extends EventEmitter {
     const item = q.items.find((i) => i.id === itemId);
     if (!item) return { ok: false, error: '排队指令不存在' };
 
+    if (q.paused) this.store.updateQueue(queueKey, { paused: false });
     this.store.updateItem(queueKey, itemId, { status: 'queued', nextRetryAt: null, lastError: null });
-    this.startItemRun(this.store.getQueue(queueKey), this.store.getQueue(queueKey).items.find((i) => i.id === itemId));
+    const refreshedQueue = this.store.getQueue(queueKey);
+    this.startItemRun(refreshedQueue, refreshedQueue.items.find((i) => i.id === itemId));
     return { ok: true };
   }
 
@@ -514,6 +532,7 @@ class Scheduler extends EventEmitter {
       executor: queue.executor,
       workDir: queue.workDir,
       sessionId: queue.threadId,
+      rolloutPath: queue.rolloutPath,
       model: queue.model,
       reasoningEffort: queue.reasoningEffort,
       permissionMode: queue.permissionMode,

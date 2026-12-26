@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QuotaPilot</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Sidebar -->
+    <aside class="left-rail">
+      <div class="brand-header">
+        <div class="brand-mark">
+          <span class="brand-glyph"></span>
+          <h1>QuotaPilot</h1>
+        </div>
+        <span class="mutex-badge" title="单实例互斥锁已生效">单实例锁</span>
+      </div>
+
+      <!-- Compact Magpie Pool Summary (click to open Pool & Mode tab) -->
+      <section class="quota-card" id="codex-hero">
+        <div class="quota-card-top">
+          <div class="quota-card-status-wrap" id="quota-card-jump" title="查看完整号池与模式">
+            <span class="quota-dot" id="quota-dot"></span>
+            <span class="quota-status-text" id="codex-hero-status">同步 Magpie...</span>
+          </div>
+          <button class="btn-mini" id="btn-refresh-quota" title="刷新额度">刷新</button>
+        </div>
+        <div class="quota-countdown-row" id="codex-countdown" hidden>
+          <span class="countdown-clock" id="countdown-clock">--:--:--</span>
+          <span class="countdown-meta" id="countdown-meta"></span>
+        </div>
+      </section>
+
+      <!-- Client Switcher -->
+      <div class="client-tabs">
+        <button class="client-tab active" data-client="codex">Codex <span class="mini-count" id="count-codex">0</span></button>
+        <button class="client-tab" data-client="antigravity">Antigravity <span class="mini-count" id="count-agy">0</span></button>
+      </div>
+
+      <!-- Search + Actions -->
+      <div class="conv-toolbar">
+        <input type="text" id="conv-search" placeholder="搜索对话框..." />
+        <button class="btn-mini" id="btn-refresh-convs" title="同步最新对话框与置顶顺序">↻</button>
+        <button class="btn-mini btn-mini-accent" id="btn-new-conv" title="新建对话">+</button>
+      </div>
+      <div class="conv-subbar">
+        <label class="inline-check"><input type="checkbox" id="filter-queued-only" /> 只看排队中</label>
+        <span class="conv-sub-hint" id="queued-total-hint">待发 0</span>
+      </div>
+
+      <!-- Conversation List (Preserves Pinned Order -> Latest Updated) -->
+      <div class="conv-list" id="conv-list"></div>
+    </aside>
+
+    <!-- Right Workspace -->
+    <main class="workspace">
+      <header class="topbar">
+        <nav class="tab-nav">
+          <button class="tab-btn active" data-tab="chat">对话框排队</button>
+          <button class="tab-btn" data-tab="pool">号池与模式 <span class="tab-mode-pill" id="tab-mode-pill">工作日</span></button>
+        </nav>
+
+        <div class="topbar-actions">
+          <button class="btn-stop-all" id="btn-emergency-stop" title="紧急刹车：立即终止正在执行的指令并退回队首，同时关闭自动排队">一键急停</button>
+          <label class="scheduler-switch" title="总闸门：开启后按规则自动排队发送；关闭后不再发新指令（不打断当前正在跑的这条）">
+            <input type="checkbox" id="toggle-scheduler" checked />
+            <span class="switch-track"></span>
+            <span class="switch-label" id="scheduler-switch-label">自动排队</span>
+          </label>
+          <button class="btn-gear" id="btn-open-settings" title="路径与高级设置">⚙</button>
+        </div>
+      </header>
+
+      <div class="toast-banner" id="toast-banner" hidden></div>
+
+      <!-- Tab 1: Conversation Queue -->
+      <section class="view-pane active" id="view-chat">
+        <div class="guardrail-strip" id="guardrail-strip">
+          <div class="guardrail-strip-text" id="guardrail-strip-text">工作日模式</div>
+          <button class="btn-ghost btn-sm" id="btn-goto-pool">号池 / 切换榨干</button>
+        </div>
+
+        <div class="conv-workspace">
+          <div class="empty-select" id="empty-select">
+            <h3>选择左侧对话框开始排队</h3>
+          </div>
+
+          <div class="active-conv-pane" id="active-conv-pane" hidden>
+            <div class="conv-head">
+              <div class="conv-head-main">
+                <div class="conv-head-title-row">
+                  <span class="badge" id="active-conv-exec">Codex</span>
+                  <h2 id="active-conv-title"></h2>
+                  <span class="state-pill" id="active-conv-state">空闲</span>
+                </div>
+                <div class="conv-head-meta">
+                  <span class="mono-path" id="active-conv-cwd"></span>
+                  <span class="mono-num" id="active-queue-counter"></span>
+                </div>
+              </div>
+              <div class="conv-head-actions">
+                <button class="btn-ghost btn-sm" id="btn-open-conv-dir">目录</button>
+                <button class="btn-ghost btn-sm" id="btn-toggle-conv-pause">暂停</button>
+                <button class="btn-ghost btn-sm" id="btn-conv-options">参数</button>
+                <button class="btn-danger-ghost" id="btn-delete-virtual" hidden>删除</button>
+              </div>
+            </div>
+
+            <div class="conv-options-drawer" id="conv-options-drawer" hidden>
+              <div class="grid-3">
+                <div class="field-row" style="margin-bottom:0;">
+                  <label>模型覆盖</label>
+                  <input type="text" id="conv-opt-model" placeholder="默认" />
+                </div>
+                <div class="field-row" style="margin-bottom:0;">
+                  <label>推理强度</label>
+                  <select id="conv-opt-effort">
+                    <option value="">默认</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                    <option value="max">max</option>
+                  </select>
+                </div>
+                <div class="field-row" style="margin-bottom:0;">
+                  <label>权限策略</label>
+                  <select id="conv-opt-perm">
+                    <option value="">默认</option>
+                    <option value="approve-for-me">自动安全审批</option>
+                    <option value="workspace-write">工作区可写</option>
+                    <option value="read-only">仅只读</option>
+                    <option value="auto">AGY auto</option>
+                    <option value="accept-edits">AGY accept-edits</option>
+                    <option value="bypass">跳过确认</option>
+                  </select>
+                </div>
+              </div>
+              <div style="display:flex; justify-content:flex-end; margin-top:8px;">
+                <button class="btn-primary btn-sm" id="btn-save-conv-options">保存</button>
+              </div>
+            </div>
+
+            <!-- Sequential Queue Items -->
+            <div class="queue-scroll" id="queue-scroll">
+              <div class="queue-items" id="queue-items"></div>
+
+              <details class="done-drawer" id="done-drawer" hidden>
+                <summary>
+                  <span id="done-summary-label">已完成 (0)</span>
+                  <button type="button" class="btn-mini" id="btn-clear-done">清空</button>
+                </summary>
+                <div class="done-list" id="done-list"></div>
+              </details>
+            </div>
+
+            <!-- Compact Auto-Loop Toggle -->
+            <div class="autoloop-bar">
+              <label class="inline-check">
+                <input type="checkbox" id="conv-continuous" />
+                <span>发完队列后自动循环追问</span>
+              </label>
+              <div class="autoloop-config" id="autoloop-config" hidden>
+                <input type="text" id="conv-continue-prompt" placeholder="每轮追问指令..." />
+                <label class="inline-num">上限 <input type="number" id="conv-max-rounds" min="0" max="200" value="0" /> 轮</label>
+                <button class="btn-ghost btn-sm" id="btn-save-autoloop">保存</button>
+              </div>
+            </div>
+
+            <!-- Composer + Dynamic Editable Quick Chips -->
+            <div class="composer-box">
+              <div class="quick-chips-bar">
+                <div class="quick-chips" id="quick-chips"></div>
+                <button type="button" class="chip-edit-btn" id="btn-manage-chips" title="新增、编辑或删除快捷指令">✎ 管理</button>
+              </div>
+              <div class="composer-input-wrap">
+                <textarea id="composer-input" rows="2" placeholder="输入指令按 Enter 加入排队（Shift+Enter 换行 · ↑ 复制上一条）..."></textarea>
+                <button class="btn-primary composer-send-btn" id="btn-enqueue">加入排队</button>
+              </div>
+            </div>
+
+            <!-- Collapsed Mini Log -->
+            <div class="mini-log-bar">
+              <button class="mini-log-toggle" id="btn-toggle-log">▸ 日志</button>
+              <div class="mini-log-body" id="mini-log-body" hidden></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 2: Pool & Operating Modes (Streamlined, Zero Bloat) -->
+      <section class="view-pane" id="view-pool">
+        <div class="settings-container">
+          <!-- Section 1: Two Modes Only -->
+          <div class="modes-row">
+            <!-- Workday Mode (Default) -->
+            <div class="mode-panel-card" id="card-workday">
+              <div class="mode-panel-head">
+                <div class="mode-title-group">
+                  <h2>工作日模式</h2>
+                  <span class="mode-tag tag-workday" id="badge-workday-active">运行中</span>
+                </div>
+                <button class="btn-ghost btn-sm" id="btn-ping-now">立即打点</button>
+              </div>
+              <div class="mode-summary-line" id="workday-summary-line">
+                周一至周五 · 10:00–18:00 保护 · 05:00 智能控窗 · 10:00 及重置+1分自动发「你好」
+              </div>
+              <details class="tune-drawer">
+                <summary>微调时间</summary>
+                <form id="workday-form" class="tune-form">
+                  <div class="weekday-pills" id="wd-days" style="margin-bottom:10px;">
+                    <label class="day-pill"><input type="checkbox" value="1" /><span>一</span></label>
+                    <label class="day-pill"><input type="checkbox" value="2" /><span>二</span></label>
+                    <label class="day-pill"><input type="checkbox" value="3" /><span>三</span></label>
+                    <label class="day-pill"><input type="checkbox" value="4" /><span>四</span></label>
+                    <label class="day-pill"><input type="checkbox" value="5" /><span>五</span></label>
+                    <label class="day-pill"><input type="checkbox" value="6" /><span>六</span></label>
+                    <label class="day-pill"><input type="checkbox" value="0" /><span>日</span></label>
+                  </div>
+                  <div class="grid-3">
+                    <div class="field-row">
+                      <label>上班</label>
+                      <input type="time" id="wd-start" value="10:00" />
+                    </div>
+                    <div class="field-row">
+                      <label>下班</label>
+                      <input type="time" id="wd-off" value="18:00" />
+                    </div>
+                    <div class="field-row">
+                      <label>重置后打点(分)</label>
+                      <input type="number" id="wd-ping-after" min="1" max="30" value="1" />
+                    </div>
+                  </div>
+                  <div class="tune-checks">
+                    <label class="inline-check"><input type="checkbox" id="wd-ping-enabled" checked /> 自动打点「你好」</label>
+                    <label class="inline-check"><input type="checkbox" id="wd-ping-r2" checked /> 自动第 2 轮打点</label>
+                    <label class="inline-check"><input type="checkbox" id="wd-force-kill" checked /> 保护时强制停机</label>
+                  </div>
+                  <div style="display:flex; justify-content:flex-end; margin-top:8px;">
+                    <button type="submit" class="btn-primary btn-sm">保存</button>
+                  </div>
+                </form>
+              </details>
+            </div>
+
+            <!-- Turbo Drain Mode (Manual with Cutoff) -->
+            <div class="mode-panel-card drain-card" id="card-drain">
+              <div class="mode-panel-head">
+                <div class="mode-title-group">
+                  <h2>疯狂榨干模式</h2>
+                  <span class="mode-tag tag-drain" id="badge-drain-active" hidden>运行中</span>
+                </div>
+              </div>
+              <form id="drain-form">
+                <div class="preset-row" style="margin: 4px 0 8px;">
+                  <button type="button" class="btn-ghost btn-sm" data-drain-preset="tomorrow-08">明早 08:00</button>
+                  <button type="button" class="btn-ghost btn-sm" data-drain-preset="tomorrow-10">明早 10:00</button>
+                  <button type="button" class="btn-ghost btn-sm" data-drain-preset="plus-6h">6 小时后</button>
+                </div>
+                <div class="drain-input-row">
+                  <input type="datetime-local" id="drain-cutoff" required />
+                  <button type="submit" class="btn-drain-start" id="btn-drain-submit">开启榨干</button>
+                  <button type="button" class="btn-ghost" id="btn-exit-drain" hidden>结束榨干</button>
+                </div>
+              </form>
+            </div>
+          </div>
+
+          <!-- Section 2: Codex Paid Account Pool (+ Live Ping Status) -->
+          <div class="settings-section">
+            <div class="section-head-row" style="margin-bottom: 10px;">
+              <h2>Codex 号池</h2>
+              <button class="btn-ghost btn-sm" id="btn-pool-refresh">刷新额度</button>
+            </div>
+            <div class="pool-grid" id="pool-codex-list"></div>
+            <div class="free-anchor-line" id="pool-free-line" hidden></div>
+            <div class="ping-log" id="ping-log"></div>
+          </div>
+
+          <!-- Section 3: Gemini / Antigravity Quota -->
+          <div class="settings-section">
+            <div class="section-head-row" style="margin-bottom: 10px;">
+              <h2>Gemini / Antigravity 额度</h2>
+              <span class="mono-num" id="agy-cli-badge" style="font-size:11.5px; color:var(--muted);"></span>
+            </div>
+            <div id="pool-gemini-body"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Quiet Gear Settings Modal (Hidden until clicked) -->
+  <div class="modal-backdrop" id="settings-modal" hidden>
+    <div class="modal-dialog" style="width: 580px; max-height: 88vh; display:flex; flex-direction:column;">
+      <div class="modal-header">
+        <h2>高级设置</h2>
+        <button class="btn-close" id="btn-close-settings">&times;</button>
+      </div>
+      <form id="settings-form" class="modal-body" style="overflow-y:auto;">
+        <div class="field-row">
+          <label for="set-magpie-path">Magpie CLI (magpie.com)</label>
+          <div class="input-with-btn">
+            <input type="text" id="set-magpie-path" />
+            <button type="button" class="btn-ghost btn-sm" data-pick-file="set-magpie-path">浏览</button>
+          </div>
+        </div>
+        <div class="field-row">
+          <label for="set-codex-path">Codex CLI (codex.cmd)</label>
+          <div class="input-with-btn">
+            <input type="text" id="set-codex-path" />
+            <button type="button" class="btn-ghost btn-sm" data-pick-file="set-codex-path">浏览</button>
+          </div>
+        </div>
+        <div class="field-row">
+          <label for="set-agy-path">Antigravity CLI (agy.exe)</label>
+          <div class="input-with-btn">
+            <input type="text" id="set-agy-path" />
+            <button type="button" class="btn-ghost btn-sm" data-pick-file="set-agy-path">浏览</button>
+          </div>
+          <div class="code-copy-row" id="agy-install-hint" style="margin-top:6px;">
+            <code>irm https://antigravity.google/cli/install.ps1 | iex</code>
+            <button type="button" class="btn-ghost btn-sm" id="btn-copy-agy-install">复制安装命令</button>
+          </div>
+        </div>
+
+        <div class="grid-3">
+          <div class="field-row">
+            <label for="set-poll-interval">轮询间隔(秒)</label>
+            <input type="number" id="set-poll-interval" min="15" max="600" />
+          </div>
+          <div class="field-row">
+            <label for="set-reset-buffer">重置缓冲(秒)</label>
+            <input type="number" id="set-reset-buffer" min="5" max="300" />
+          </div>
+          <div class="field-row">
+            <label for="set-agy-cooldown">AGY 冷却(分)</label>
+            <input type="number" id="set-agy-cooldown" min="1" max="180" />
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="field-row">
+            <label for="set-codex-perm">Codex 默认权限</label>
+            <select id="set-codex-perm">
+              <option value="approve-for-me">自动安全审批</option>
+              <option value="workspace-write">工作区可写</option>
+              <option value="read-only">仅只读</option>
+              <option value="bypass">跳过确认</option>
+            </select>
+          </div>
+          <div class="field-row">
+            <label for="set-agy-mode">AGY 默认模式</label>
+            <select id="set-agy-mode">
+              <option value="auto">auto</option>
+              <option value="accept-edits">accept-edits</option>
+              <option value="plan">plan</option>
+              <option value="bypass">bypass</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field-row">
+          <label for="set-resume-prompt">429 恢复续跑指令</label>
+          <input type="text" id="set-resume-prompt" />
+        </div>
+
+        <div class="tune-checks" style="margin-bottom: 12px;">
+          <label class="inline-check"><input type="checkbox" id="set-ignore-free" /> 忽略 Free 主账号</label>
+          <label class="inline-check"><input type="checkbox" id="set-auto-fork" /> 桌面端锁定时自动分叉续跑</label>
+          <label class="inline-check"><input type="checkbox" id="set-minimize-tray" /> 关闭最小化到托盘</label>
+          <label class="inline-check"><input type="checkbox" id="set-notifications" /> 桌面通知</label>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn-ghost" id="btn-cancel-settings">关闭</button>
+          <button type="submit" class="btn-primary">保存设置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Manage Quick Chips Modal -->
+  <div class="modal-backdrop" id="chips-modal" hidden>
+    <div class="modal-dialog" style="width: 640px; max-height: 86vh; display:flex; flex-direction:column;">
+      <div class="modal-header">
+        <h2>管理快捷指令</h2>
+        <button class="btn-close" id="btn-close-chips">&times;</button>
+      </div>
+      <div class="modal-body" style="overflow-y:auto; flex:1;">
+        <div class="chips-editor-list" id="chips-editor-list"></div>
+        <button type="button" class="btn-ghost btn-sm" id="btn-add-chip" style="margin-top: 10px;">+ 新增快捷指令</button>
+      </div>
+      <div class="modal-footer" style="padding: 12px 18px; border-top: 1px solid var(--border); justify-content: space-between;">
+        <button type="button" class="btn-ghost btn-sm" id="btn-reset-chips">恢复默认</button>
+        <div style="display:flex; gap:8px;">
+          <button type="button" class="btn-ghost" id="btn-cancel-chips">取消</button>
+          <button type="button" class="btn-primary" id="btn-save-chips">保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- New Conversation Modal -->
+  <div class="modal-backdrop" id="new-conv-modal" hidden>
+    <div class="modal-dialog" style="width: 440px;">
+      <div class="modal-header">
+        <h2>新建对话排队</h2>
+        <button class="btn-close" id="btn-close-new-conv">&times;</button>
+      </div>
+      <form id="new-conv-form" class="modal-body">
+        <div class="field-row">
+          <label>客户端</label>
+          <select id="new-conv-exec">
+            <option value="codex">Codex</option>
+            <option value="antigravity">Antigravity</option>
+          </select>
+        </div>
+        <div class="field-row">
+          <label>对话名称</label>
+          <input type="text" id="new-conv-title" required placeholder="输入名称" />
+        </div>
+        <div class="field-row">
+          <label>工作目录</label>
+          <div class="input-with-btn">
+            <input type="text" id="new-conv-cwd" required placeholder="选择项目目录" />
+            <button type="button" class="btn-ghost btn-sm" id="btn-pick-new-cwd">浏览</button>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-ghost" id="btn-cancel-new-conv">取消</button>
+          <button type="submit" class="btn-primary">创建</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

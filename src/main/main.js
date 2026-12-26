@@ -1,0 +1,375 @@
+const { app, BrowserWindow, Tray, Menu, ipcMain, dialog, Notification, shell, nativeImage } = require('electron');
+const path = require('path');
+const { Store, defaultQuickChips } = require('./store');
+const { Scheduler } = require('./scheduler');
+
+// Single-Instance Mutex Lock ("竞争锁"): prevents opening multiple EXEs
+const gotTheLock = app.requestSingleInstanceLock();
+if (!gotTheLock) {
+  app.quit();
+  process.exit(0);
+}
+
+app.setAppUserModelId('com.quotapilot.scheduler');
+
+let mainWindow = null;
+let tray = null;
+let store = null;
+let scheduler = null;
+let isQuitting = false;
+let currentTrayMode = null;
+
+function assetPath(filename) {
+  return path.join(__dirname, '..', '..', 'build', filename);
+}
+
+function showMainWindow() {
+  if (!mainWindow) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+app.on('second-instance', () => {
+  showMainWindow();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('app:notice', {
+      type: 'info',
+      message: 'QuotaPilot 已在运行中（单实例互斥锁生效），已为你切换到当前窗口。',
+    });
+  }
+});
+
+function formatShortReset(isoStr) {
+  if (!isoStr) return '';
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return '';
+  const diffSec = Math.max(0, Math.floor((d.getTime() - Date.now()) / 1000));
+  const h = Math.floor(diffSec / 3600);
+  const m = Math.floor((diffSec % 3600) / 60);
+  const timeStr = d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+  return `${timeStr}（剩余 ${h > 0 ? `${h}h` : ''}${m}m）`;
+}
+
+function updateTray(payload) {
+  if (!tray) return;
+  const summary = payload.summary;
+  const mode = summary.mode || 'ready';
+
+  if (mode !== currentTrayMode) {
+    currentTrayMode = mode;
+    const iconFile =
+      mode === 'running'
+        ? 'tray-running.png'
+        : mode === 'waiting'
+          ? 'tray-waiting.png'
+          : mode === 'paused' || mode === 'protected'
+            ? 'tray-paused.png'
+            : 'tray-ready.png';
+    const img = nativeImage.createFromPath(assetPath(iconFile));
+    if (!img.isEmpty()) tray.setImage(img);
+  }
+
+  const modeName = summary.operatingMode === 'drain' ? '疯狂榨干' : summary.operatingMode === 'workday' ? '工作日模式' : '自由模式';
+  let tooltip = `QuotaPilot [${modeName}]`;
+  if (mode === 'protected') {
+    tooltip = `QuotaPilot [${modeName}] · 工作额度保护中`;
+  } else if (mode === 'paused') {
+    tooltip = `QuotaPilot [${modeName}] · 已暂停 · 排队 ${summary.pendingCount + summary.waitingCount} 条`;
+  } else if (mode === 'running') {
+    tooltip = `QuotaPilot [${modeName}] · 执行中 ${summary.runningCount} 条 · 剩余 ${summary.pendingCount + summary.waitingCount} 条`;
+  } else if (mode === 'waiting') {
+    const resetText = formatShortReset(payload.quota?.codex?.nextResetAt);
+    tooltip = `QuotaPilot [${modeName}] · 等额度 ${resetText ? `(${resetText})` : ''} · 待发 ${summary.waitingCount + summary.pendingCount} 条`;
+  } else {
+    const avail = payload.quota?.codex?.availableCount ?? 0;
+    tooltip = `QuotaPilot [${modeName}] · Codex 可用 ${avail} 个 · 队列空闲`;
+  }
+  tray.setToolTip(tooltip);
+
+  const menu = Menu.buildFromTemplate([
+    { label: '打开 QuotaPilot', click: () => showMainWindow() },
+    { type: 'separator' },
+    {
+      label: summary.schedulerEnabled ? '暂停自动排队发送' : '开启自动排队发送',
+      click: async () => {
+        store.updateSettings({ schedulerEnabled: !summary.schedulerEnabled });
+        scheduler.emitState();
+        if (!summary.schedulerEnabled) await scheduler.tick();
+      },
+    },
+    {
+      label: '立即停止全部运行中的指令',
+      click: () => scheduler.emergencyStopAll(),
+    },
+    {
+      label: '立即刷新 Magpie 额度',
+      click: async () => {
+        await scheduler.refreshQuota(true);
+        await scheduler.tick();
+      },
+    },
+    { type: 'separator' },
+    {
+      label: '彻底退出',
+      click: () => {
+        isQuitting = true;
+        if (scheduler) scheduler.stop();
+        app.quit();
+      },
+    },
+  ]);
+  tray.setContextMenu(menu);
+}
+
+function createTray() {
+  const icon = nativeImage.createFromPath(assetPath('tray-ready.png'));
+  tray = new Tray(icon);
+  tray.setToolTip('QuotaPilot · 正在初始化');
+  tray.on('double-click', () => showMainWindow());
+  tray.on('click', () => showMainWindow());
+}
+
+function createWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1280,
+    height: 830,
+    minWidth: 1020,
+    minHeight: 660,
+    title: 'QuotaPilot — AI 对话排队与额度调度器',
+    icon: assetPath('icon.png'),
+    backgroundColor: '#F5F6F8',
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+
+  mainWindow.on('close', (event) => {
+    if (!isQuitting && store && store.getSettings().minimizeToTray) {
+      event.preventDefault();
+      mainWindow.hide();
+    }
+  });
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+}
+
+function registerIpc() {
+  ipcMain.handle('app:getState', () => scheduler.getSnapshotPayload());
+
+  ipcMain.handle('quota:refresh', async () => {
+    await scheduler.refreshQuota(true);
+    await scheduler.tick();
+    return scheduler.getSnapshotPayload();
+  });
+
+  ipcMain.handle('conv:refresh', async () => {
+    await scheduler.refreshConversations();
+    return scheduler.getSnapshotPayload();
+  });
+
+  ipcMain.handle('quota:togglePin', async (_, { pin, enabled }) => {
+    const s = store.getSettings();
+    const set = new Set(s.disabledPins || []);
+    if (enabled) set.delete(pin);
+    else set.add(pin);
+    store.updateSettings({ disabledPins: Array.from(set) });
+    await scheduler.refreshQuota(true);
+    await scheduler.tick();
+    return scheduler.getSnapshotPayload();
+  });
+
+  ipcMain.handle('scheduler:toggle', async (_, enabled) => {
+    store.updateSettings({ schedulerEnabled: Boolean(enabled) });
+    scheduler.emitState();
+    if (enabled) await scheduler.tick();
+    return scheduler.getSnapshotPayload();
+  });
+
+  ipcMain.handle('scheduler:emergencyStop', () => {
+    const res = scheduler.emergencyStopAll();
+    return { ...res, state: scheduler.getSnapshotPayload() };
+  });
+
+  ipcMain.handle('ping:runNow', async () => {
+    const res = await scheduler.pinger.checkAndPing({ manual: true });
+    return { ...res, state: scheduler.getSnapshotPayload() };
+  });
+
+  ipcMain.handle('conv:create', (_, payload) => {
+    const created = store.createVirtualConversation(payload);
+    scheduler.emitState();
+    return created;
+  });
+
+  ipcMain.handle('conv:deleteVirtual', (_, key) => {
+    scheduler.cancelQueueRun(key, 'queued');
+    const ok = store.deleteVirtualQueue(key);
+    scheduler.emitState();
+    return ok;
+  });
+
+  ipcMain.handle('queue:update', async (_, { key, patch, meta }) => {
+    if (meta) store.ensureQueue(meta);
+    const updated = store.updateQueue(key, patch);
+    scheduler.emitState();
+    if (updated && !updated.paused) await scheduler.tick();
+    return scheduler.getSnapshotPayload();
+  });
+
+  ipcMain.handle('queue:stopRun', (_, key) => {
+    const ok = scheduler.cancelQueueRun(key, 'queued');
+    scheduler.emitState();
+    return ok;
+  });
+
+  ipcMain.handle('item:enqueue', async (_, { meta, text }) => {
+    const { queue, item } = store.enqueuePrompt(meta, text);
+    scheduler.log(queue.key, 'info', `新增排队指令 #${queue.items.length}: ${text.slice(0, 80)}`);
+    scheduler.emitState();
+    await scheduler.tick();
+    return { queue, item, state: scheduler.getSnapshotPayload() };
+  });
+
+  ipcMain.handle('item:update', (_, { key, itemId, patch }) => {
+    store.updateItem(key, itemId, patch);
+    scheduler.emitState();
+    return scheduler.getSnapshotPayload();
+  });
+
+  ipcMain.handle('item:remove', (_, { key, itemId }) => {
+    const q = store.getQueue(key);
+    if (q) {
+      const target = q.items.find((i) => i.id === itemId);
+      if (target && target.status === 'running') {
+        scheduler.cancelQueueRun(key, 'queued');
+      }
+    }
+    store.removeItem(key, itemId);
+    scheduler.emitState();
+    return scheduler.getSnapshotPayload();
+  });
+
+  ipcMain.handle('item:move', (_, { key, itemId, direction }) => {
+    store.moveItem(key, itemId, direction);
+    scheduler.emitState();
+    return scheduler.getSnapshotPayload();
+  });
+
+  ipcMain.handle('item:retry', async (_, { key, itemId }) => {
+    store.updateItem(key, itemId, {
+      status: 'queued',
+      nextRetryAt: null,
+      lastError: null,
+    });
+    scheduler.emitState();
+    await scheduler.tick();
+    return scheduler.getSnapshotPayload();
+  });
+
+  ipcMain.handle('item:runNow', (_, { key, itemId }) => {
+    const res = scheduler.runItemNow(key, itemId);
+    return { ...res, state: scheduler.getSnapshotPayload() };
+  });
+
+  ipcMain.handle('item:clearDone', (_, key) => {
+    store.clearDoneItems(key);
+    scheduler.emitState();
+    return scheduler.getSnapshotPayload();
+  });
+
+  ipcMain.handle('queue:logs', (_, key) => store.readLogs(key, 300));
+
+  ipcMain.handle('chips:reset', () => {
+    store.updateSettings({ quickChips: defaultQuickChips() });
+    scheduler.emitState();
+    return scheduler.getSnapshotPayload();
+  });
+
+  ipcMain.handle('settings:update', async (_, patch) => {
+    store.updateSettings(patch);
+    scheduler.refreshBinaries();
+    scheduler.scheduleLoop();
+    scheduler.enforceModeGuardrailsNow();
+    await scheduler.refreshQuota(true);
+    await scheduler.pinger.checkAndPing({ manual: false });
+    await scheduler.tick();
+    return scheduler.getSnapshotPayload();
+  });
+
+  ipcMain.handle('dialog:pickDirectory', async () => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: '选择项目工作目录',
+      properties: ['openDirectory'],
+    });
+    return res.canceled ? null : res.filePaths[0];
+  });
+
+  ipcMain.handle('dialog:pickFile', async (_, title) => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: title || '选择可执行文件',
+      properties: ['openFile'],
+    });
+    return res.canceled ? null : res.filePaths[0];
+  });
+
+  ipcMain.handle('shell:openPath', async (_, targetPath) => {
+    if (targetPath) await shell.openPath(targetPath);
+  });
+}
+
+app.whenReady().then(async () => {
+  const dataDir = path.join(app.getPath('userData'), 'data');
+  store = new Store(dataDir);
+  scheduler = new Scheduler(store);
+
+  registerIpc();
+  createTray();
+  createWindow();
+
+  scheduler.on('state', (payload) => {
+    updateTray(payload);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('app:state', payload);
+    }
+  });
+
+  scheduler.on('log', (data) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('queue:log', data);
+    }
+  });
+
+  scheduler.on('notify', ({ title, body }) => {
+    if (store.getSettings().desktopNotifications && Notification.isSupported()) {
+      const n = new Notification({ title, body, icon: assetPath('icon.png') });
+      n.on('click', () => showMainWindow());
+      n.show();
+    }
+  });
+
+  setInterval(() => {
+    if (scheduler) updateTray(scheduler.getSnapshotPayload());
+  }, 30000);
+
+  await scheduler.start();
+});
+
+app.on('before-quit', () => {
+  isQuitting = true;
+  if (scheduler) scheduler.stop();
+});
+
+app.on('window-all-closed', () => {
+  if (!store || !store.getSettings().minimizeToTray) {
+    app.quit();
+  }
+});

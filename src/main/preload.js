@@ -1,0 +1,47 @@
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('quotaPilot', {
+  getState: () => ipcRenderer.invoke('app:getState'),
+  refreshQuota: () => ipcRenderer.invoke('quota:refresh'),
+  refreshConversations: () => ipcRenderer.invoke('conv:refresh'),
+  toggleAccountPin: (pin, enabled) => ipcRenderer.invoke('quota:togglePin', { pin, enabled }),
+  toggleScheduler: (enabled) => ipcRenderer.invoke('scheduler:toggle', enabled),
+  emergencyStopAll: () => ipcRenderer.invoke('scheduler:emergencyStop'),
+  runPingNow: () => ipcRenderer.invoke('ping:runNow'),
+
+  createConversation: (payload) => ipcRenderer.invoke('conv:create', payload),
+  deleteVirtualConversation: (key) => ipcRenderer.invoke('conv:deleteVirtual', key),
+  updateQueueSettings: (key, patch, meta) => ipcRenderer.invoke('queue:update', { key, patch, meta }),
+  stopQueueRun: (key) => ipcRenderer.invoke('queue:stopRun', key),
+
+  enqueuePrompt: (meta, text) => ipcRenderer.invoke('item:enqueue', { meta, text }),
+  updateItem: (key, itemId, patch) => ipcRenderer.invoke('item:update', { key, itemId, patch }),
+  removeItem: (key, itemId) => ipcRenderer.invoke('item:remove', { key, itemId }),
+  moveItem: (key, itemId, direction) => ipcRenderer.invoke('item:move', { key, itemId, direction }),
+  retryItem: (key, itemId) => ipcRenderer.invoke('item:retry', { key, itemId }),
+  runItemNow: (key, itemId) => ipcRenderer.invoke('item:runNow', { key, itemId }),
+  clearDoneItems: (key) => ipcRenderer.invoke('item:clearDone', key),
+  getLogs: (key) => ipcRenderer.invoke('queue:logs', key),
+
+  updateSettings: (patch) => ipcRenderer.invoke('settings:update', patch),
+  resetQuickChips: () => ipcRenderer.invoke('chips:reset'),
+  pickDirectory: () => ipcRenderer.invoke('dialog:pickDirectory'),
+  pickFile: (title) => ipcRenderer.invoke('dialog:pickFile', title),
+  openPath: (targetPath) => ipcRenderer.invoke('shell:openPath', targetPath),
+
+  onState: (cb) => {
+    const listener = (_, data) => cb(data);
+    ipcRenderer.on('app:state', listener);
+    return () => ipcRenderer.removeListener('app:state', listener);
+  },
+  onLog: (cb) => {
+    const listener = (_, data) => cb(data);
+    ipcRenderer.on('queue:log', listener);
+    return () => ipcRenderer.removeListener('queue:log', listener);
+  },
+  onNotice: (cb) => {
+    const listener = (_, data) => cb(data);
+    ipcRenderer.on('app:notice', listener);
+    return () => ipcRenderer.removeListener('app:notice', listener);
+  },
+});

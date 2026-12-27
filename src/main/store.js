@@ -117,6 +117,7 @@ function defaultSettings() {
     ignoreFreeAccounts: true,
     disabledPins: [],
     pollIntervalSeconds: 60,
+    desktopMaxAttempts: 3,
     resetBufferSeconds: 30,
     antigravityCooldownMinutes: 15,
     minimizeToTray: true,
@@ -140,7 +141,7 @@ function makeQueueItem(text, extra = {}) {
   return {
     id: crypto.randomUUID().slice(0, 8),
     text: String(text || '').trim(),
-    status: 'queued', // queued | running | waiting_quota | waiting_window | waiting_idle | done | failed
+    status: 'queued', // queued | running | waiting_quota | waiting_window | waiting_idle | waiting_desktop | done | failed
     isAutoLoop: Boolean(extra.isAutoLoop),
     wasInterrupted: false,
     attemptCount: 0,
@@ -182,10 +183,12 @@ function normalizeQueue(q) {
     paused: Boolean(q.paused),
     continuousMode: Boolean(q.continuousMode),
     continuePrompt: (q.continuePrompt || '').trim(),
-    maxAutoRounds: Number.isFinite(Number(q.maxAutoRounds)) ? Math.max(0, Number(q.maxAutoRounds)) : 0,
+    maxAutoRounds: Math.min(200, Math.max(0, Math.floor(Number(q.maxAutoRounds) || 0))),
     autoRoundsDone: Number.isFinite(Number(q.autoRoundsDone)) ? Number(q.autoRoundsDone) : 0,
     model: (q.model || '').trim(),
     reasoningEffort: (q.reasoningEffort || '').trim(),
+    nativeModel: (q.nativeModel || '').trim(),
+    nativeReasoningEffort: (q.nativeReasoningEffort || '').trim(),
     permissionMode: (q.permissionMode || '').trim(),
     items: Array.isArray(q.items) ? q.items.map((it) => ({ ...it })) : [],
     updatedAt: q.updatedAt || new Date().toISOString(),
@@ -197,6 +200,7 @@ class Store {
     this.dataDir = dataDir;
     this.logsDir = path.join(dataDir, 'logs');
     this.stateFile = path.join(dataDir, 'state.json');
+    this.draftRecoveryFile = path.join(dataDir, 'draft-recovery.json');
     fs.mkdirSync(this.logsDir, { recursive: true });
 
     this.state = {
@@ -204,6 +208,7 @@ class Store {
       settings: defaultSettings(),
       workdayPings: null,
       queues: {}, // key -> ConversationQueue
+      drafts: {},
       inputHistory: [], // newest last, persisted for Up/Down arrow recall
     };
     this.load();
@@ -214,103 +219,152 @@ class Store {
       this.save();
       return;
     }
+    const raw = fs.readFileSync(this.stateFile, 'utf8');
+    let parsed;
     try {
-      const raw = fs.readFileSync(this.stateFile, 'utf8');
-      const parsed = JSON.parse(raw);
-      const mergedSettings = {
-        ...defaultSettings(),
-        ...(parsed.settings || {}),
-        workdayMode: {
-          ...defaultWorkdayMode(),
-          ...(parsed.settings?.workdayMode || {}),
-        },
-        drainMode: {
-          ...defaultDrainMode(),
-          ...(parsed.settings?.drainMode || {}),
-        },
-        guardrails: {
-          ...defaultGuardrails(),
-          ...(parsed.settings?.guardrails || {}),
-        },
-        quickChips: Array.isArray(parsed.settings?.quickChips)
-          ? parsed.settings.quickChips
-          : defaultQuickChips(),
-      };
-
-      const queues = {};
-      let mutated = 'autoForkOnWriterConflict' in mergedSettings;
-      delete mergedSettings.autoForkOnWriterConflict;
-      if (parsed.queues && typeof parsed.queues === 'object') {
-        for (const [k, v] of Object.entries(parsed.queues)) {
-          const queue = normalizeQueue({ ...v, key: k });
-          queues[k] = queue;
-          if (queue.threadId === (v.threadId || null)) continue;
-          mutated = true;
-          if (!v.threadId) continue;
-          queue.legacyThreadId = v.threadId;
-          queue.rolloutPath = '';
-          for (const item of queue.items) {
-            if (item.status !== 'done' && (item.status === 'running' || item.wasInterrupted)) {
-              // The old CLI may still own the fork. Never replay that turn on the parent.
-              queue.paused = true;
-              item.status = 'queued';
-              item.wasInterrupted = false;
-              item.nextRetryAt = null;
-              item.lastSummary = '';
-              item.lastProgress = '';
-              item.progressAt = null;
-              item.progressTurnId = null;
-              item.stopState = null;
-              item.turnId = null;
-              item.turnAccepted = false;
-              item.transport = null;
-              item.lastError = '旧版曾在分支执行。请查看旧分支，恢复后将向原对话发送本条指令。';
-            }
-          }
-        }
-      }
-
-      // A desktop turn may still be executing after the scheduler exits.
-      for (const q of Object.values(queues)) {
-        for (const item of q.items) {
-          if (item.status === 'running') {
-            item.status = 'queued';
-            item.stopState = null;
-            if (q.executor === 'codex') {
-              q.paused = true;
-              item.wasInterrupted = Boolean(item.turnAccepted);
-              item.lastError = '上次退出时任务仍在执行，请核对原对话后恢复。';
-            } else {
-              item.wasInterrupted = Boolean(q.threadId);
-              item.lastError = '上次退出时任务仍在执行，已恢复到队首';
-            }
-            item.nextRetryAt = null;
-            mutated = true;
-          }
-        }
-      }
-
-      this.state = {
-        version: 3,
-        settings: mergedSettings,
-        workdayPings: parsed.workdayPings || null,
-        queues,
-        inputHistory: Array.isArray(parsed.inputHistory) ? parsed.inputHistory.slice(-100) : [],
-      };
-      if (mutated) this.save();
+      parsed = JSON.parse(raw);
     } catch (err) {
-      console.error('[Store] Failed to load state.json:', err);
+      fs.copyFileSync(this.stateFile, `${this.stateFile}.bak-${Date.now()}`);
+      throw err;
+    }
+    const mergedSettings = {
+      ...defaultSettings(),
+      ...(parsed.settings || {}),
+      workdayMode: {
+        ...defaultWorkdayMode(),
+        ...(parsed.settings?.workdayMode || {}),
+      },
+      drainMode: {
+        ...defaultDrainMode(),
+        ...(parsed.settings?.drainMode || {}),
+      },
+      guardrails: {
+        ...defaultGuardrails(),
+        ...(parsed.settings?.guardrails || {}),
+      },
+      quickChips: Array.isArray(parsed.settings?.quickChips)
+        ? parsed.settings.quickChips
+        : defaultQuickChips(),
+    };
+
+    const queues = {};
+    let mutated = 'autoForkOnWriterConflict' in mergedSettings;
+    delete mergedSettings.autoForkOnWriterConflict;
+    if (parsed.queues && typeof parsed.queues === 'object') {
+      for (const [k, v] of Object.entries(parsed.queues)) {
+        const queue = normalizeQueue({ ...v, key: k });
+        queues[k] = queue;
+        if (queue.threadId === (v.threadId || null)) continue;
+        mutated = true;
+        if (!v.threadId) continue;
+        queue.legacyThreadId = v.threadId;
+        queue.rolloutPath = '';
+        for (const item of queue.items) {
+          if (item.status !== 'done' && (item.status === 'running' || item.wasInterrupted)) {
+            // The old CLI may still own the fork. Never replay that turn on the parent.
+            queue.paused = true;
+            item.status = 'queued';
+            item.wasInterrupted = false;
+            item.nextRetryAt = null;
+            item.lastSummary = '';
+            item.lastProgress = '';
+            item.progressAt = null;
+            item.progressTurnId = null;
+            item.stopState = null;
+            item.turnId = null;
+            item.turnAccepted = false;
+            item.transport = null;
+            item.lastError = '旧版曾在分支执行。请查看旧分支，恢复后将向原对话发送本条指令。';
+          }
+        }
+      }
+    }
+
+    // A desktop turn may still be executing after the scheduler exits.
+    for (const q of Object.values(queues)) {
+      for (const item of q.items) {
+        if (item.status === 'running') {
+          item.status = 'queued';
+          item.stopState = null;
+          q.paused = true;
+          item.wasInterrupted = Boolean(item.turnAccepted || item.wasInterrupted);
+          item.lastError = '上次退出时任务仍在执行，请核对原对话后恢复。';
+          item.nextRetryAt = null;
+          mutated = true;
+        }
+      }
+    }
+
+    this.state = {
+      version: 3,
+      revision: parsed.revision || 0,
+      settings: mergedSettings,
+      workdayPings: parsed.workdayPings || null,
+      queues,
+      drafts: parsed.drafts || {},
+      inputHistory: Array.isArray(parsed.inputHistory) ? parsed.inputHistory.slice(-100) : [],
+    };
+    if (fs.existsSync(this.draftRecoveryFile)) {
+      const recovery = JSON.parse(fs.readFileSync(this.draftRecoveryFile, 'utf8'));
+      if (recovery.revision === this.state.revision) this.state.drafts = recovery.drafts;
+      this.recoveryPending = true;
+    }
+    if (mutated) this.save();
+  }
+
+  save(next = this.state) {
+    next = { ...next, revision: (this.state.revision || 0) + 1 };
+    const tmp = `${this.stateFile}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
+    fs.renameSync(tmp, this.stateFile);
+    this.state = next;
+    if (this.recoveryPending) {
       try {
-        fs.copyFileSync(this.stateFile, `${this.stateFile}.bak-${Date.now()}`);
-      } catch (_) {}
-      this.save();
+        fs.unlinkSync(this.draftRecoveryFile);
+        this.recoveryPending = false;
+      } catch {
+        // A stale copy cannot override a newer committed revision.
+      }
     }
   }
 
-  save() {
-    const tmp = `${this.stateFile}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), 'utf8');
-    fs.renameSync(tmp, this.stateFile);
+  getDrafts() {
+    return structuredClone(this.state.drafts);
+  }
+
+  hasItemDraft(key, itemId) {
+    return this.hasDraft(`item:${key}:${itemId}`);
+  }
+
+  hasDraft(name) {
+    return Boolean(this.state.drafts[name]);
+  }
+
+  // Commit an edit and remove its draft in the same atomic file replacement.
+  commit(changes, clearDraft) {
+    const next = { ...this.state, ...changes };
+    if (clearDraft) {
+      next.drafts = { ...next.drafts };
+      delete next.drafts[clearDraft];
+    }
+    this.save(next);
+  }
+
+  writeDraft(name, draft) {
+    const drafts = { ...this.state.drafts };
+    if (draft === null) delete drafts[name];
+    else drafts[name] = draft;
+    try {
+      this.commit({ drafts });
+    } catch {
+      // A locked state file must not lose a keystroke or release an edited queue head.
+      const tmp = this.draftRecoveryFile + '.tmp';
+      const recovery = { revision: this.state.revision || 0, drafts };
+      fs.writeFileSync(tmp, JSON.stringify(recovery), 'utf8');
+      fs.renameSync(tmp, this.draftRecoveryFile);
+      this.recoveryPending = true;
+      this.state.drafts = drafts;
+    }
   }
 
   getWorkdayPings() {
@@ -319,8 +373,7 @@ class Store {
 
   saveWorkdayPings(dayState) {
     if (JSON.stringify(this.state.workdayPings) === JSON.stringify(dayState)) return;
-    this.state.workdayPings = structuredClone(dayState);
-    this.save();
+    this.commit({ workdayPings: structuredClone(dayState) });
   }
 
   getSettings() {
@@ -333,6 +386,7 @@ class Store {
   }
 
   updateSettings(patch) {
+    const previous = this.state.settings;
     const nextWorkday = patch.workdayMode
       ? { ...defaultWorkdayMode(), ...(this.state.settings.workdayMode || {}), ...patch.workdayMode }
       : this.state.settings.workdayMode;
@@ -342,14 +396,23 @@ class Store {
     const nextGuardrails = patch.guardrails
       ? { ...defaultGuardrails(), ...(this.state.settings.guardrails || {}), ...patch.guardrails }
       : this.state.settings.guardrails;
-    this.state.settings = {
+    const settings = {
       ...this.state.settings,
       ...patch,
       workdayMode: nextWorkday,
       drainMode: nextDrain,
       guardrails: nextGuardrails,
     };
-    this.save();
+    const drafts = { ...this.state.drafts };
+    if ('quickChips' in patch) delete drafts.chips;
+    if ('resumePrompt' in patch) delete drafts.resume;
+    this.commit({ settings, drafts });
+    const before = previous.operatingMode === 'drain' ? previous.drainMode.cutoffAt : null;
+    const after = settings.operatingMode === 'drain' ? settings.drainMode.cutoffAt : null;
+    if (before !== after) {
+      const describe = (iso) => iso ? new Date(iso).toLocaleString('zh-CN', { hour12: false }) + ' (' + iso + ')' : '关闭';
+      this.appendLog('global', 'info', '榨干截止设置 · ' + describe(before) + ' → ' + describe(after));
+    }
     return this.getSettings();
   }
 
@@ -366,19 +429,19 @@ class Store {
     return found ? normalizeQueue(found) : null;
   }
 
-  ensureQueue(meta) {
-    const existing = this.state.queues[meta.key];
+  queueFromMeta(meta) {
+    const existing = this.getQueue(meta.key);
     if (existing) {
       if (meta.title && !existing.isVirtualNew) existing.title = meta.title;
       if (meta.workDir) existing.workDir = meta.workDir;
       if (meta.rolloutPath) existing.rolloutPath = meta.rolloutPath;
       if (meta.threadId && !existing.threadId) existing.threadId = meta.threadId;
+      if (meta.nativeModel) existing.nativeModel = meta.nativeModel;
+      if (meta.nativeReasoningEffort) existing.nativeReasoningEffort = meta.nativeReasoningEffort;
       existing.updatedAt = new Date().toISOString();
-      this.state.queues[meta.key] = normalizeQueue(existing);
-      this.save();
-      return normalizeQueue(this.state.queues[meta.key]);
+      return normalizeQueue(existing);
     }
-    const created = normalizeQueue({
+    return normalizeQueue({
       key: meta.key,
       executor: meta.executor || 'codex',
       threadId: meta.threadId || null,
@@ -386,14 +449,21 @@ class Store {
       title: meta.title || '新对话',
       workDir: meta.workDir || os.homedir(),
       rolloutPath: meta.rolloutPath || '',
+      model: (meta.model || '').trim(),
+      reasoningEffort: (meta.reasoningEffort || '').trim(),
+      nativeModel: (meta.nativeModel || '').trim(),
+      nativeReasoningEffort: (meta.nativeReasoningEffort || '').trim(),
       items: [],
     });
-    this.state.queues[meta.key] = created;
-    this.save();
-    return normalizeQueue(created);
   }
 
-  createVirtualConversation({ executor, title, workDir }) {
+  ensureQueue(meta) {
+    const queue = this.queueFromMeta(meta);
+    this.commit({ queues: { ...this.state.queues, [meta.key]: queue } });
+    return normalizeQueue(queue);
+  }
+
+  createVirtualConversation({ executor, title, workDir, model, reasoningEffort }) {
     const id = crypto.randomUUID().slice(0, 8);
     const key = `${executor}:new-${id}`;
     return this.ensureQueue({
@@ -403,26 +473,33 @@ class Store {
       isVirtualNew: true,
       title: (title || '').trim() || `新建 ${executor === 'codex' ? 'Codex' : 'Antigravity'} 对话`,
       workDir: (workDir || '').trim() || os.homedir(),
+      model: (model || '').trim(),
+      reasoningEffort: (reasoningEffort || '').trim(),
     });
   }
 
-  updateQueue(key, patch) {
+  updateQueue(key, patch, clearDraft) {
     const q = this.state.queues[key];
     if (!q) return null;
-    this.state.queues[key] = normalizeQueue({
+    const updated = normalizeQueue({
       ...q,
       ...patch,
       key,
       updatedAt: new Date().toISOString(),
     });
-    this.save();
-    return normalizeQueue(this.state.queues[key]);
+    this.commit({ queues: { ...this.state.queues, [key]: updated } }, clearDraft);
+    return normalizeQueue(updated);
   }
 
   deleteVirtualQueue(key) {
     if (this.state.queues[key]) {
-      delete this.state.queues[key];
-      this.save();
+      const queues = { ...this.state.queues };
+      const drafts = { ...this.state.drafts };
+      delete queues[key];
+      delete drafts[`composer:${key}`];
+      delete drafts[`loop:${key}`];
+      for (const item of this.state.queues[key].items) delete drafts[`item:${key}:${item.id}`];
+      this.commit({ queues, drafts });
       return true;
     }
     return false;
@@ -432,48 +509,36 @@ class Store {
     return [...(this.state.inputHistory || [])];
   }
 
-  pushInputHistory(text) {
-    const clean = String(text || '').trim();
-    if (!clean) return;
-    if (!Array.isArray(this.state.inputHistory)) this.state.inputHistory = [];
-    // Deduplicate consecutive identical entries
-    if (this.state.inputHistory[this.state.inputHistory.length - 1] !== clean) {
-      this.state.inputHistory.push(clean);
-      if (this.state.inputHistory.length > 100) {
-        this.state.inputHistory = this.state.inputHistory.slice(-100);
-      }
-    }
-  }
-
-  enqueuePrompt(meta, text, extra = {}) {
-    const q = this.ensureQueue(meta);
+  enqueuePrompt(meta, text, extra = {}, fromComposer = false) {
+    const q = this.queueFromMeta(meta);
     const item = makeQueueItem(text, extra);
-    this.state.queues[q.key].items.push(item);
-    this.state.queues[q.key].updatedAt = new Date().toISOString();
-    if (!extra.isAutoLoop) this.pushInputHistory(text);
-    this.save();
-    return { queue: normalizeQueue(this.state.queues[q.key]), item };
+    q.items.push(item);
+    const inputHistory = this.getInputHistory();
+    if (!extra.isAutoLoop && item.text && inputHistory.at(-1) !== item.text) inputHistory.push(item.text);
+    this.commit({
+      queues: { ...this.state.queues, [q.key]: q },
+      inputHistory: inputHistory.slice(-100),
+    }, fromComposer ? `composer:${q.key}` : null);
+    return { queue: normalizeQueue(q), item: { ...item } };
   }
 
-  updateItem(key, itemId, patch) {
+  updateItem(key, itemId, patch, clearDraft) {
     const q = this.state.queues[key];
     if (!q) return null;
     const idx = q.items.findIndex((i) => i.id === itemId);
     if (idx === -1) return null;
-    q.items[idx] = { ...q.items[idx], ...patch };
-    q.updatedAt = new Date().toISOString();
-    this.save();
-    return { ...q.items[idx] };
+    const items = [...q.items];
+    items[idx] = { ...items[idx], ...patch };
+    this.updateQueue(key, { items }, clearDraft);
+    return { ...items[idx] };
   }
 
   removeItem(key, itemId) {
     const q = this.state.queues[key];
     if (!q) return false;
-    const before = q.items.length;
-    q.items = q.items.filter((i) => i.id !== itemId);
-    if (q.items.length !== before) {
-      q.updatedAt = new Date().toISOString();
-      this.save();
+    const items = q.items.filter((i) => i.id !== itemId);
+    if (items.length !== q.items.length) {
+      this.updateQueue(key, { items }, `item:${key}:${itemId}`);
       return true;
     }
     return false;
@@ -488,20 +553,16 @@ class Store {
     if (target < 0 || target >= q.items.length) return false;
     if (q.items[idx].status === 'running' || q.items[target].status === 'running') return false;
     if (q.items[idx].status === 'done' || q.items[target].status === 'done') return false;
-    const tmp = q.items[idx];
-    q.items[idx] = q.items[target];
-    q.items[target] = tmp;
-    q.updatedAt = new Date().toISOString();
-    this.save();
+    const items = [...q.items];
+    [items[idx], items[target]] = [items[target], items[idx]];
+    this.updateQueue(key, { items });
     return true;
   }
 
   clearDoneItems(key) {
     const q = this.state.queues[key];
     if (!q) return false;
-    q.items = q.items.filter((i) => i.status !== 'done');
-    q.updatedAt = new Date().toISOString();
-    this.save();
+    this.updateQueue(key, { items: q.items.filter((i) => i.status !== 'done') });
     return true;
   }
 

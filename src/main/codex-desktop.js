@@ -85,19 +85,31 @@ if ([QuotaPilotWindow]::IsIconic($hwnd)) { [QuotaPilotWindow]::ShowWindow($hwnd,
 [QuotaPilotWindow]::SetForegroundWindow($hwnd) | Out-Null
 $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
 $deadline = [DateTime]::UtcNow.AddSeconds(7)
+$failure = 11
 do {
-  $documents = @(Get-Controls $root ([System.Windows.Automation.ControlType]::Document) |
-    Where-Object { Test-ThreadDocument $_ })
-  if ($documents.Count -eq 1) {
-    $document = $documents[0]
-    if ($env:QUOTAPILOT_ACTION -eq 'stop') { break }
-    $edits = @(Get-Controls $document ([System.Windows.Automation.ControlType]::Edit) |
-      Where-Object { $_.Current.ClassName -match '(^|\s)ProseMirror(\s|$)' -and $_.Current.IsEnabled -and -not $_.Current.IsOffscreen })
-    if ($edits.Count -eq 1) { break }
+  try {
+    $failure = 11
+    $documents = @(Get-Controls $root ([System.Windows.Automation.ControlType]::Document) |
+      Where-Object { Test-ThreadDocument $_ })
+    if ($documents.Count -eq 1) {
+      $document = $documents[0]
+      $edits = @()
+      if ($env:QUOTAPILOT_ACTION -ne 'stop') {
+        $edits = @(Get-Controls $document ([System.Windows.Automation.ControlType]::Edit) |
+          Where-Object { $_.Current.ClassName -match '(^|\s)ProseMirror(\s|$)' -and $_.Current.IsEnabled -and -not $_.Current.IsOffscreen })
+      }
+      if ($edits.Count -gt 1) { exit 18 }
+      if ($env:QUOTAPILOT_ACTION -ne 'stop' -and $edits.Count -eq 0) { $failure = 17 }
+      elseif ([QuotaPilotWindow]::GetForegroundWindow() -ne $hwnd) { $failure = 16 }
+      elseif (Test-Target) { $failure = 0; break }
+    }
+  } catch [System.Windows.Automation.ElementNotAvailableException] {
+    # The original document may have been replaced during navigation.
+    $failure = 11
   }
   Start-Sleep -Milliseconds 200
 } while ([DateTime]::UtcNow -lt $deadline)
-if ($documents.Count -ne 1 -or -not (Test-Target)) { exit 11 }
+if ($failure) { exit $failure }
 
 $stopButtons = @(Get-StopButtons $document)
 if ($env:QUOTAPILOT_ACTION -eq 'stop') {
@@ -132,14 +144,15 @@ if ($env:QUOTAPILOT_ACTION -eq 'stop') {
   exit 0
 }
 if ($stopButtons.Count) { exit 12 }
-if ($edits.Count -ne 1) { exit 11 }
+if (-not (Test-Target)) { exit 16 }
 
 $edit = $edits[0]
 if (Get-ComposerText $edit) { exit 13 }
 if (-not (Confirm-Action 'PASTE')) { exit 14 }
 $edit.SetFocus()
 Start-Sleep -Milliseconds 100
-if (-not (Test-Target) -or -not $edit.Current.HasKeyboardFocus -or (Get-ComposerText $edit)) { exit 14 }
+if (-not (Test-Target) -or -not $edit.Current.HasKeyboardFocus) { exit 16 }
+if (Get-ComposerText $edit) { exit 13 }
 $promptText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:QUOTAPILOT_PROMPT_B64))
 $clipboard = [System.Windows.Forms.Clipboard]::GetDataObject()
 $backup = [System.Windows.Forms.DataObject]::new()
@@ -288,13 +301,20 @@ async function sendPromptToCodexDesktop(threadId, title, promptText, confirmActi
   if (result.code === 0 && result.stdout.includes('SENT')) return;
   const messages = {
     10: 'Codex 窗口已关闭，请重试。',
-    11: '未能核对原对话标题或输入框，请打开原对话后重试。',
+    11: '未能匹配唯一的 Codex 原对话，请核对对话标题。',
     12: '原对话仍在运行，请等它完成后重试。',
     13: '原对话有未发送的草稿，请处理后重试。',
     14: '输入焦点已改变，请核对原对话。',
     15: '粘贴内容与排队指令不符，请检查原对话输入框。',
+    16: 'Codex 原对话未保持在前台，请切回原对话。',
+    17: '原对话输入框尚未就绪，请检查 Codex 窗口。',
+    18: '检测到多个可用输入框，请在 Codex 中只保留目标输入框。',
   };
-  throw new Error(messages[result.code] || '桌面端发送结果待确认，请核对原对话后再试。');
+  const error = new Error(messages[result.code] || '桌面端发送结果待确认，请核对原对话后再试。');
+  // Code 16 occurs after focus checks but always before clipboard access.
+  if (result.code === 16) error.retryBeforePaste = true;
+  if (result.code === 13) error.retryBeforePaste = false;
+  throw error;
 }
 
 async function stopDesktopTurn(threadId, turnId, monitor, onLog) {
@@ -315,7 +335,7 @@ async function stopDesktopTurn(threadId, turnId, monitor, onLog) {
   if (result.stdout.includes('ESCAPED')) {
     onLog('info', '已在原对话发送 Esc，等待回执。');
   } else if (result.code && monitor.isActive()) {
-    const reason = { 10: '未找到窗口', 11: '窗口或对话已切换', 12: '未能核对回合', 13: '输入框不可用或有草稿', 14: '焦点已改变' };
+    const reason = { 10: '未找到窗口', 11: '窗口或对话已切换', 12: '未能核对回合', 13: '输入框不可用或有草稿', 14: '焦点已改变', 16: '原对话未在前台' };
     onLog('warn', '停止请求未确认 · ' + (reason[result.code] || '窗口操作失败'));
   }
 }
@@ -326,6 +346,7 @@ function createCodexDesktopTask({ threadId, title, promptText, onLog, onAccepted
   let monitor;
   let targetTitle;
   let acceptedTurnId;
+  let pasteAuthorized = false;
   let stopping = false;
 
   // Keep the original watcher alive until Codex reports a terminal event.
@@ -356,19 +377,22 @@ function createCodexDesktopTask({ threadId, title, promptText, onLog, onAccepted
     const conversation = await findCodexConversation(threadId);
     if (signal.aborted) return stopped;
     if (!conversation?.rolloutPath) throw new Error('无法定位原对话的记录文件，请刷新对话列表。');
-    if (conversation.externalBusy) throw new Error('原对话正在生成回复，请稍后重试。');
+    if (conversation.externalBusy) throw new Error('原对话正在生成回复。');
     targetTitle = conversation.windowTitle || conversation.title || title;
     onLog('info', '正在打开 Codex 原对话…');
-    if (!(await openCodexThread(threadId))) throw new Error('打开 Codex 原对话失败，请检查桌面端。');
+    if (!(await openCodexThread(threadId))) throw new Error('打开 Codex 原对话失败。');
     await new Promise((resolve) => setTimeout(resolve, 800));
     if (signal.aborted) return stopped;
 
     await sendPromptToCodexDesktop(threadId, targetTitle, promptText, async (action) => {
       if (signal.aborted || canSubmit?.() === false) return false;
-      if (action === 'PASTE') return true;
       const current = await findCodexConversation(threadId);
       if (signal.aborted || canSubmit?.() === false || !current || current.externalBusy ||
           current.rolloutPath !== conversation.rolloutPath || current.turnId !== conversation.turnId) return false;
+      if (action === 'PASTE') {
+        pasteAuthorized = true;
+        return true;
+      }
       // Take the offset just before Enter, after the paste and clipboard restore.
       monitor = monitorRollout(current.rolloutPath, {
         threadId,
@@ -382,14 +406,31 @@ function createCodexDesktopTask({ threadId, title, promptText, onLog, onAccepted
         },
       });
       return true;
+    }).catch((error) => {
+      // After authorizing Enter the helper can fail even though Codex received
+      // the prompt. Keep reading this turn instead of submitting a second copy.
+      if (!monitor) throw error;
+      onLog('warn', '正在核对原对话的发送回执…');
     });
     const result = await monitor.promise;
+    const confirmedQuotaError = result.accepted && result.quotaExhausted;
+    if (!result.ok && !result.aborted && !result.cancelled && !confirmedQuotaError) {
+      result.needsConfirmation = true;
+      result.quotaExhausted = false;
+    }
     if (result.aborted) onLog('info', '已收到 Codex 原对话的中断回执。');
     return { mode: 'result', result };
   })().catch((error) => {
     monitor?.cancel();
     if (signal.aborted && !monitor) return stopped;
-    return { mode: 'result', result: { ok: false, sessionId: threadId, lastError: error.message } };
+    return {
+      mode: 'result',
+      result: {
+        ok: false, sessionId: threadId, lastError: error.message,
+        retryBeforePaste: error.retryBeforePaste ?? !pasteAuthorized,
+        needsConfirmation: pasteAuthorized && !error.retryBeforePaste,
+      },
+    };
   });
 
   return {

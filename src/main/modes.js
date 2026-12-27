@@ -63,7 +63,7 @@ function findNextWorkStart(now, workDaysSet, workStartMin) {
  * - 'workday': Smart Workday mode (blocks during work hours; during pre-work 5h window ensures NO fresh/overlapping paid account gets touched; enables auto-ping)
  * - 'custom': Free mode using custom guardrails
  */
-function evaluateOperatingMode(settings, quotaSnapshot, nowMs = Date.now()) {
+function evaluateOperatingMode(settings, quotaSnapshot, nowMs = Date.now(), agyQuota = null) {
   const mode = settings.operatingMode || 'workday';
   const now = new Date(nowMs);
 
@@ -152,11 +152,13 @@ function evaluateOperatingMode(settings, quotaSnapshot, nowMs = Date.now()) {
       if (nowMs >= dangerZoneStartMs && nowMs < nextWorkStartMs) {
         // Magpie chooses the routing account. Stop before even an exhausted
         // account resets and becomes eligible for rotation into a new window.
-        const paid = (quotaSnapshot?.codex?.accounts || []).filter((a) => !a.ignored && !a.isExpired && !a.isFree);
+        const paid = agyQuota
+          ? [{ available: agyQuota.hasQuota, windows: agyQuota.fiveHour ? [{ ...agyQuota.fiveHour, name: '5h' }] : [] }]
+          : (quotaSnapshot?.codex?.accounts || []).filter((a) => !a.ignored && !a.isExpired && !a.isFree);
         const stopBufferMs = Math.max(30000, Number(settings.resetBufferSeconds || 30) * 1000);
         let stopAt = nextWorkStartMs;
         let usable = false;
-        let unsafe = !paid.length || Boolean(quotaSnapshot?.error);
+        let unsafe = !paid.length || (agyQuota ? !agyQuota.hasQuota : Boolean(quotaSnapshot?.error));
         for (const account of paid) {
           const window = fiveHourWindow(account);
           const resetMs = Date.parse(window?.resetsAt);

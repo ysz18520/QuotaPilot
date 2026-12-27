@@ -14,37 +14,28 @@ function isWriterConflictText(text) {
   return WRITER_CONFLICT_RE.test(text);
 }
 
-function killProcessTree(pid) {
-  if (!pid) return Promise.resolve();
+function killProcessTree(child, onLog) {
   if (process.platform !== 'win32') {
-    try {
-      process.kill(pid, 'SIGTERM');
-    } catch (_) {}
-    return Promise.resolve();
+    child.kill('SIGTERM');
+    return;
   }
 
-  return new Promise((resolve) => {
-    let settled = false;
-    let timer = null;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      resolve();
-    };
-
-    try {
-      const killer = spawn('taskkill', ['/pid', String(pid), '/t', '/f'], {
-        windowsHide: true,
-        stdio: 'ignore',
-      });
-      killer.once('error', finish);
-      killer.once('close', finish);
-      timer = setTimeout(finish, 1200);
-    } catch (_) {
-      finish();
-    }
-  });
+  // Killing cmd.exe alone can orphan the actual CLI and its subprocesses.
+  // Leave the handle available for another stop attempt if taskkill fails.
+  const failed = () => onLog('warn', '无法确认进程树已终止，等待 CLI 退出回执。');
+  try {
+    const killer = spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], {
+      windowsHide: true,
+      stdio: 'ignore',
+      timeout: 1200,
+    });
+    killer.once('error', failed);
+    killer.once('close', (code) => {
+      if (code && child.exitCode === null) failed();
+    });
+  } catch {
+    failed();
+  }
 }
 
 function quoteCmdArg(arg) {
@@ -88,102 +79,40 @@ function extractSessionIdFromJson(obj) {
   return null;
 }
 
-function summarizeJsonEvent(obj) {
-  if (!obj || typeof obj !== 'object') return null;
-  const type = obj.type || obj.event || '';
-
-  if (type === 'error' || obj.error) {
-    const msg =
-      typeof obj.error === 'string'
-        ? obj.error
-        : obj.error?.message || obj.message || JSON.stringify(obj);
-    return { level: 'error', text: msg };
-  }
-
-  if (type === 'thread.started' || type === 'session.started') {
-    const sid = extractSessionIdFromJson(obj);
-    return { level: 'info', text: `会话已连接 (${sid || 'unknown'})` };
-  }
-
-  if (obj.item && typeof obj.item === 'object') {
-    const item = obj.item;
-    const itemType = item.type || '';
-    if (itemType === 'agent_message' || itemType === 'assistant_message' || itemType === 'message') {
-      const text = item.text || item.content || '';
-      if (text) return { level: 'assistant', text: String(text) };
-    }
-    if (itemType === 'command_execution') {
-      const cmd = item.command || '';
-      const status = item.status || type;
-      return { level: 'tool', text: `[命令 ${status}] ${cmd}`.trim() };
-    }
-    if (itemType === 'file_change' || itemType === 'patch_apply') {
-      return { level: 'tool', text: `[文件修改] ${item.path || item.status || ''}`.trim() };
-    }
-    if (itemType === 'reasoning') {
-      const t = item.text || '';
-      if (t) return { level: 'dim', text: `[思考] ${String(t).slice(0, 260)}` };
-    }
-  }
-
-  if (typeof obj.text === 'string' && obj.text.trim()) {
-    return { level: 'assistant', text: obj.text.trim() };
-  }
-  if (typeof obj.message === 'string' && obj.message.trim()) {
-    return { level: 'info', text: obj.message.trim() };
-  }
-  if (typeof obj.result === 'string' && obj.result.trim()) {
-    return { level: 'assistant', text: obj.result.trim() };
-  }
-  if (type === 'turn.completed' || type === 'turn.failed') {
-    return {
-      level: type === 'turn.failed' ? 'error' : 'info',
-      text: type === 'turn.failed' ? `回合失败: ${obj.error?.message || ''}` : '本回合执行完成',
-    };
-  }
-  return null;
+function agyErrorMessage(error) {
+  if (typeof error === 'string') return error;
+  return error?.message || error?.status || 'Antigravity 执行失败';
 }
 
 function buildCodexArgs(task, settings, useResumeSession, outputFile) {
-  const model = task.model || settings.defaultCodexModel;
+  const model = task.model || (!useResumeSession && settings.defaultCodexModel);
   const perm = task.permissionMode || settings.defaultCodexPermission || 'approve-for-me';
 
   const args = ['exec'];
-  if (useResumeSession && task.sessionId) args.push('resume');
-  args.push('--json', '--skip-git-repo-check', '--output-last-message', outputFile);
-
-  if (useResumeSession && task.sessionId) {
-    if (model) args.push('-m', model);
-    if (task.reasoningEffort) args.push('-c', `model_reasoning_effort=${task.reasoningEffort}`);
-    if (perm === 'bypass') {
-      args.push('--dangerously-bypass-approvals-and-sandbox');
-    }
-    args.push(task.sessionId, '-');
-    return args;
-  }
-
-  if (task.workDir) args.push('-C', task.workDir);
-  if (model) args.push('-m', model);
-  if (task.reasoningEffort) args.push('-c', `model_reasoning_effort=${task.reasoningEffort}`);
-
+  // Sandbox and approval options belong to exec, before the resume subcommand.
   if (perm === 'bypass') {
     args.push('--dangerously-bypass-approvals-and-sandbox');
-  } else if (perm === 'read-only') {
-    args.push('-s', 'read-only');
-  } else if (perm === 'workspace-write') {
-    args.push('-s', 'workspace-write');
-  } else {
+  } else if (perm === 'read-only' || perm === 'workspace-write') {
+    args.push('-s', perm);
+  } else if (!useResumeSession || task.permissionMode === 'approve-for-me') {
     args.push('--approve-for-me');
   }
 
+  if (useResumeSession && task.sessionId) args.push('resume');
+  else if (task.workDir) args.push('-C', task.workDir);
+  args.push('--json', '--skip-git-repo-check', '--output-last-message', outputFile);
+  if (model) args.push('-m', model);
+  if (task.reasoningEffort) args.push('-c', `model_reasoning_effort=${task.reasoningEffort}`);
+  if (useResumeSession && task.sessionId) args.push(task.sessionId);
   args.push('-');
   return args;
 }
 
 function buildAntigravityArgs(task, settings, useResumeSession) {
-  const model = task.model || settings.defaultAgyModel;
+  const model = task.model || (!useResumeSession && settings.defaultAgyModel);
   const mode = task.permissionMode || settings.defaultAgyMode || 'auto';
-  const args = ['--output-format', 'stream-json'];
+  // Keep the language server in this process tree so stopping the CLI stops its work.
+  const args = ['--no-server', '--input-format', 'stream-json', '--output-format', 'stream-json'];
 
   if (useResumeSession && task.sessionId) {
     args.push('--conversation', task.sessionId);
@@ -197,8 +126,11 @@ function buildAntigravityArgs(task, settings, useResumeSession) {
     args.push('--mode', mode);
   }
 
-  args.push('-p', '-');
   return args;
+}
+
+function agyInput(promptText) {
+  return JSON.stringify({ event: 'user', message: { content: String(promptText) } });
 }
 
 function createCliTask({
@@ -210,8 +142,8 @@ function createCliTask({
   onLog,
   onSessionId,
   onAccepted,
-  onAssistantMessage,
   onProgress,
+  onStopUnconfirmed,
 }) {
   const workDir = task.workDir && fs.existsSync(task.workDir) ? task.workDir : process.cwd();
   const isCodex = task.executor === 'codex';
@@ -309,42 +241,71 @@ function createCliTask({
       }
     };
 
+    let responseStep;
+    let responseText = '';
+    let lastUpdate = 0;
+    let completedTools = 0;
+
+    const handleAgyEvent = (obj) => {
+      const step = obj.step_update;
+      const result = obj.result;
+    const sid = extractSessionIdFromJson(obj) || extractSessionIdFromJson(obj.init) ||
+      extractSessionIdFromJson(step) || extractSessionIdFromJson(result);
+      if (sid && capturedSessionId && sid !== capturedSessionId) wrongThread = true;
+      if (wrongThread) return;
+      if (sid && !capturedSessionId) {
+        capturedSessionId = sid;
+        onSessionId(sid);
+      }
+
+      const failure = obj.error || result?.error || (result?.status && result.status !== 'SUCCESS' && result.status);
+      if (failure || obj.event === 'error' || obj.type === 'error') {
+        turnFailed = true;
+        lastErrorText = agyErrorMessage(failure || obj.message);
+        detectedQuotaError ||= isQuotaErrorText(lastErrorText) || isQuotaErrorText(failure?.code);
+        onLog('error', lastErrorText);
+        return;
+      }
+      if (step && !turnStarted && capturedSessionId &&
+          (step.step_type !== 'user_input' || step.state === 'DONE')) {
+        turnStarted = true;
+        onAccepted?.(capturedSessionId);
+      }
+      if (step?.step_type === 'agent_response') {
+        if (responseStep !== step.step_index) {
+          responseStep = step.step_index;
+          responseText = '';
+        }
+        responseText += step.text_delta || '';
+        if (responseText && (step.state === 'DONE' || Date.now() - lastUpdate >= 500)) {
+          lastUpdate = Date.now();
+          onProgress?.(responseText.trim(), obj.timestamp);
+        }
+      } else if (step?.step_type === 'tool' && step.state === 'DONE') {
+        completedTools++;
+        onProgress?.('本轮已完成 ' + completedTools + ' 次工具调用', obj.timestamp);
+      }
+
+      const answer = typeof result === 'string' ? result : result?.response;
+      if (typeof answer === 'string') {
+        lastAssistantText = answer.trim();
+      } else if (!obj.event && obj.item?.type === 'agent_message') {
+        const text = messageText(obj.item.text || obj.item.content);
+        if (obj.item.phase === 'final_answer') lastAssistantText = text;
+        else if (text) onProgress?.(text, obj.timestamp);
+      }
+    };
+
     const handleStdoutLine = (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
-
       if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-        try {
-          const obj = JSON.parse(trimmed);
-          if (isCodex) return handleCodexEvent(obj);
-          const sid = extractSessionIdFromJson(obj);
-          if (sid && sid !== capturedSessionId) {
-            capturedSessionId = sid;
-            onSessionId(sid);
-          }
-          const summary = summarizeJsonEvent(obj);
-          if (summary) {
-            onLog(summary.level, summary.text);
-            if (summary.level === 'assistant') {
-              lastAssistantText = summary.text;
-              onAssistantMessage(summary.text);
-            }
-            if (summary.level === 'error') {
-              lastErrorText = summary.text;
-              if (isQuotaErrorText(summary.text)) detectedQuotaError = true;
-            }
-          }
-          if (isQuotaErrorText(trimmed)) {
-            detectedQuotaError = true;
-          }
-          if (isWriterConflictText(trimmed)) {
-            detectedWriterConflict = true;
-          }
-          return;
-        } catch (_) {}
+        let obj;
+        try { obj = JSON.parse(trimmed); } catch { return; }
+        if (isCodex) handleCodexEvent(obj);
+        else handleAgyEvent(obj);
+        return;
       }
-
-      if (!isCodex) onLog('stdout', trimmed);
       if (isQuotaErrorText(trimmed)) {
         detectedQuotaError = true;
         lastErrorText = trimmed;
@@ -409,12 +370,23 @@ function createCliTask({
         if (lastAssistantText) detectedQuotaError = false;
         else if (!lastErrorText) lastErrorText = 'Codex 未返回最终回复，请查看原对话。';
       }
-      if (wrongThread) {
-        lastErrorText = 'Codex CLI 返回了不同的对话，请在原对话核对。';
+      if (!isCodex && !cancelled && code === 0 && !turnFailed) {
+        if (lastAssistantText) detectedQuotaError = false;
+        else if (!lastErrorText) lastErrorText = 'Antigravity 未返回最终回复，请核对原对话。';
+      }
+      // A new queue needs an ID to resume. Starting the next prompt without
+      // one would silently create another conversation.
+      const missingSession = !capturedSessionId && (turnStarted || Boolean(lastAssistantText));
+      const unverifiedSession = wrongThread || missingSession;
+      if (unverifiedSession) {
+        lastErrorText = wrongThread
+          ? 'CLI 返回了不同的对话，请在原对话核对。'
+          : 'CLI 未返回新对话 ID，请核对客户端中的执行结果。';
         detectedQuotaError = false;
+        detectedWriterConflict = false;
       }
       const ok = !cancelled && code === 0 && !detectedQuotaError && !detectedWriterConflict &&
-        !turnFailed && !wrongThread && (!isCodex || Boolean(lastAssistantText));
+        !turnFailed && !unverifiedSession && Boolean(lastAssistantText);
       if (!ok && !cancelled && !lastErrorText) {
         lastErrorText = detectedQuotaError
           ? '触发限流或额度耗尽 (429)'
@@ -426,6 +398,7 @@ function createCliTask({
         cancelled,
         quotaExhausted: detectedQuotaError,
         writerConflict: detectedWriterConflict,
+        needsConfirmation: unverifiedSession || (!cancelled && !ok && !detectedQuotaError && turnStarted),
         accepted: turnStarted,
         exitCode: code,
         sessionId: capturedSessionId,
@@ -435,7 +408,8 @@ function createCliTask({
     });
 
     try {
-      child.stdin.write(String(promptText) + '\n', 'utf8');
+      const input = isCodex ? String(promptText) : agyInput(promptText);
+      child.stdin.write(input + '\n', 'utf8');
       child.stdin.end();
     } catch (err) {
       onLog('error', `写入提示词到 stdin 失败: ${err.message}`);
@@ -445,31 +419,14 @@ function createCliTask({
   return {
     promise,
     cancel() {
-      if (cancelled) return;
+      if (settled || cancelTimer) return;
       cancelled = true;
-      if (child && child.pid) {
+      if (child?.pid && child.exitCode === null) {
         onLog('warn', '正在终止任务进程树...');
-        try {
-          child.stdin?.destroy();
-          child.stdout?.destroy();
-          child.stderr?.destroy();
-        } catch (_) {}
-        killProcessTree(child.pid).finally(() => {
-          try {
-            child.kill('SIGKILL');
-          } catch (_) {}
-        });
+        killProcessTree(child, onLog);
         cancelTimer = setTimeout(() => {
-          finish({
-            ok: false,
-            cancelled: true,
-            quotaExhausted: false,
-            writerConflict: false,
-            exitCode: null,
-            sessionId: capturedSessionId,
-            lastError: '已停止，进程清理超时但调度状态已释放',
-            lastMessage: lastAssistantText,
-          });
+          cancelTimer = null;
+          if (!settled) onStopUnconfirmed?.();
         }, 1500);
       }
     },
@@ -503,10 +460,11 @@ function executeTask(options) {
   let currentHandle = null;
 
   const promise = (async () => {
-    const canUseDesktop =
+    const canUseResumeThread =
       task.executor === 'codex' &&
       useResumeSession &&
       Boolean(task.sessionId);
+    const canUseDesktop = canUseResumeThread && !task.desktopOverride;
 
     if (canUseDesktop) {
       const desktopHandle = createCodexDesktopTask({
@@ -528,11 +486,15 @@ function executeTask(options) {
         return desktopResult.result;
       }
       if (cancelled || options.canSubmit?.() === false) return cancelledTaskResult(task.sessionId);
-      onTransport?.('cli');
       onLog('warn', 'Codex 桌面端已关闭，使用 CLI 继续原对话。');
     }
 
-    if (cancelled) return cancelledTaskResult(task.sessionId);
+    if (canUseResumeThread && task.desktopOverride) {
+      onLog('info', '本条指令设置了模型或权限覆盖，使用 CLI resume 写入原对话。');
+    }
+
+    if (cancelled || options.canSubmit?.() === false) return cancelledTaskResult(task.sessionId);
+    onTransport?.('cli');
     const cliHandle = createCliTask(options);
     currentHandle = cliHandle;
     if (cancelled) cliHandle.cancel();

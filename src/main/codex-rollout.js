@@ -88,7 +88,7 @@ async function* readBackwards(file, end, includeAnswers = false) {
         if (!line.length || line.length > MAX_LINE || line[0] !== 123) continue;
         const prefix = line.toString('utf8', 0, 240);
         if (!/task_complete|task_started|turn_aborted/.test(prefix) &&
-            !(includeAnswers && /item_completed|response_item|agent_message/.test(prefix))) continue;
+            !(includeAnswers && /item_completed|response_item|agent_message|compacted/.test(prefix))) continue;
         const record = parseRecord(line);
         if (record) yield record;
       }
@@ -117,7 +117,8 @@ async function latestConclusion(file, threadId) {
         const text = messageText(event.last_agent_message);
         if (text) return { text, timestamp, turnId };
       }
-    } else if (event.type === 'task_started' || event.type === 'turn_aborted') {
+    } else if (event.type === 'task_started' || event.type === 'turn_aborted' ||
+               event.type === 'compacted' || item?.type === 'ContextCompaction') {
       completion = null;
     } else if (completion && (!turnId || turnId === completion.turnId)) {
       const text = assistantText(item, 'final_answer');
@@ -133,6 +134,7 @@ async function latestProgress(file, threadId, targetTurnId) {
   if (!targetTurnId) return null;
   let commands = 0;
   let lastCommandAt;
+  let crossedCompaction = false;
   for await (const { event, turnId, item, timestamp } of readBackwards(file, rolloutSize(file, threadId), true)) {
     if (event.thread_id && event.thread_id !== threadId) continue;
     if (event.type === 'task_started') {
@@ -141,7 +143,8 @@ async function latestProgress(file, threadId, targetTurnId) {
     }
     if (turnId && turnId !== targetTurnId) continue;
     if (event.type === 'task_complete' && !event.error && messageText(event.last_agent_message)) return null;
-    if (assistantText(item, 'final_answer')) return null;
+    if (event.type === 'compacted' || item?.type === 'ContextCompaction') crossedCompaction = true;
+    if (!crossedCompaction && assistantText(item, 'final_answer')) return null;
     const text = assistantText(item, 'commentary');
     if (text) return { text, timestamp, turnId: targetTurnId };
     if (event.type === 'item_completed' && item?.type === 'CommandExecution') {
@@ -195,6 +198,13 @@ function monitorRollout(file, { threadId, promptText, onAccepted, onProgress, st
     }
     if (!turnId || (id && id !== turnId)) return;
 
+    // Context compaction can emit a final_answer for its summary mid-turn.
+    // Only text after that boundary may stand in for an empty task_complete.
+    if (event.type === 'compacted' || item?.type === 'ContextCompaction') {
+      finalAnswer = '';
+      return;
+    }
+
     // Match the submitted prompt as well as the turn. Environment and tool
     // messages may also be represented as user-role response items.
     if (!accepted) {
@@ -235,7 +245,8 @@ function monitorRollout(file, { threadId, promptText, onAccepted, onProgress, st
     }
     finalAnswer = assistantText(item, 'final_answer') || finalAnswer;
     const progress = assistantText(item, 'commentary');
-    if (progress && progress !== lastProgress && !finalAnswer) {
+    if (progress && progress !== lastProgress) {
+      finalAnswer = '';
       lastProgress = progress;
       onProgress?.(progress, timestamp);
     } else if (!lastProgress && !finalAnswer && event.type === 'item_completed' && item?.type === 'CommandExecution') {

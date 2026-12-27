@@ -1,6 +1,8 @@
 const { spawn } = require('child_process');
 const { checkBinaryAvailable } = require('./magpie');
 
+const AGY_PING_REASON = '已跳过 Gemini 打点。当前 agy 无法确认发送后不保存会话。';
+
 function runAgyCmd(agyPath, args, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
     const child = spawn(agyPath, args, {
@@ -54,6 +56,7 @@ function normalizeAgyUsageJson(parsed) {
     'Antigravity';
 
   const rawList =
+    collectGroupedBuckets(parsed) ||
     (Array.isArray(parsed.windows) && parsed.windows) ||
     (Array.isArray(parsed.quotas) && parsed.quotas) ||
     (Array.isArray(parsed.buckets) && parsed.buckets) ||
@@ -62,23 +65,18 @@ function normalizeAgyUsageJson(parsed) {
 
   for (const w of rawList) {
     if (!w || typeof w !== 'object') continue;
-    const name = w.name || w.label || w.window || w.model || w.id || '额度';
-    let used = null;
-    if (typeof w.used === 'number') used = w.used;
-    else if (typeof w.percentUsed === 'number') used = w.percentUsed;
-    else if (typeof w.usedPercent === 'number') used = w.usedPercent;
-    else if (typeof w.remaining === 'number') used = Math.max(0, 100 - w.remaining);
-    else if (typeof w.remainingPercent === 'number') used = Math.max(0, 100 - w.remainingPercent);
-
-    if (used !== null && used <= 1 && used > 0 && w.remaining <= 1) {
-      used = Math.round(used * 100);
-    }
+    const rawName = w.name || w.label || w.window || w.model || w.id || '额度';
+    const name = w.group ? `${w.group} · ${rawName}` : rawName;
+    const percent = getRemainingPercent(w);
+    const remaining = percent === null ? null : Math.max(0, Math.min(100, percent));
 
     windows.push({
       name: String(name),
-      used: used !== null ? Math.round(Math.max(0, Math.min(100, used))) : 0,
-      remaining: used !== null ? Math.round(Math.max(0, 100 - used)) : 100,
-      resetsAt: w.resetsAt || w.resetAt || w.resetTime || w.resets_at || null,
+      group: w.group || '',
+      window: String(w.window || rawName),
+      used: remaining === null ? null : 100 - remaining,
+      remaining,
+      resetsAt: w.resetsAt || w.resetAt || w.resetTime || w.reset_time || w.resets_at || null,
       display: w.display || w.summary || null,
     });
   }
@@ -93,6 +91,71 @@ function normalizeAgyUsageJson(parsed) {
     fetchedAt: new Date().toISOString(),
     error: null,
   };
+}
+
+function collectGroupedBuckets(parsed) {
+  const groups = [
+    parsed?.command?.data?.groups,
+    parsed?.data?.groups,
+    parsed?.groups,
+  ].find((value) => Array.isArray(value));
+  if (!groups) return null;
+
+  const buckets = [];
+  for (const group of groups) {
+    if (!group || typeof group !== 'object' || !Array.isArray(group.buckets)) continue;
+    for (const bucket of group.buckets) {
+      if (bucket && typeof bucket === 'object') buckets.push({ ...bucket, group: group.name });
+    }
+  }
+  return buckets.length ? buckets : null;
+}
+
+function getRemainingPercent(bucket) {
+  if (typeof bucket.remaining_fraction === 'number') {
+    return bucket.remaining_fraction <= 1
+      ? bucket.remaining_fraction * 100
+      : bucket.remaining_fraction;
+  }
+  if (typeof bucket.remainingPercent === 'number') {
+    return bucket.remainingPercent;
+  }
+  if (typeof bucket.remaining === 'number') {
+    return bucket.remaining <= 1 ? bucket.remaining * 100 : bucket.remaining;
+  }
+  if (typeof bucket.used === 'number') {
+    const used = bucket.used <= 1 ? bucket.used * 100 : bucket.used;
+    return 100 - used;
+  }
+  if (typeof bucket.percentUsed === 'number') {
+    return 100 - bucket.percentUsed;
+  }
+  if (typeof bucket.usedPercent === 'number') {
+    return 100 - bucket.usedPercent;
+  }
+  return null;
+}
+
+// Antigravity reports separate model groups. Within a group both limits apply.
+function getAgyQuota(usage, model = '', weeklyReserve = 0) {
+  const otherGroup = /claude|gpt/i.test(model);
+  const label = otherGroup ? 'Claude / GPT' : 'Gemini';
+  const matchesGroup = otherGroup ? /claude|gpt/i : /gemini/i;
+  const windows = (usage?.windows || []).filter((w) => !w.group || matchesGroup.test(w.group));
+  const fiveHour = windows.find((w) => /five[ _-]?hour|5\s*(?:h|小时)/i.test(w.window + ' ' + w.name));
+  const weekly = windows.find((w) => /week|7\s*(?:d|天)|周/i.test(w.window + ' ' + w.name));
+  const known = windows.filter((w) => Number.isFinite(w.remaining));
+  const exhausted = known.filter((w) => w.remaining <= (w === weekly ? weeklyReserve : 0));
+  const resets = exhausted.map((w) => Date.parse(w.resetsAt)).filter(Number.isFinite);
+  const nextResetMs = resets.length ? Math.max(...resets) : null;
+  let reason = '';
+  if (usage?.error) reason = 'agy 额度查询失败，' + usage.error.slice(0, 160);
+  else if (!usage?.connected || !known.length) reason = 'agy 未返回 ' + label + ' 可用额度，等待重新查询。';
+  else if (exhausted.length) {
+    const limit = exhausted.includes(weekly) ? '周额度' : '额度';
+    reason = label + ' ' + limit + (weekly?.remaining > 0 && exhausted.includes(weekly) ? '已达预留值' : '已用尽');
+  }
+  return { label, fiveHour, weekly, hasQuota: !reason, reason, nextResetMs };
 }
 
 /**
@@ -163,4 +226,4 @@ async function fetchAgyUsageDirect(settings) {
   }
 }
 
-module.exports = { fetchAgyUsageDirect };
+module.exports = { fetchAgyUsageDirect, normalizeAgyUsageJson, getAgyQuota, AGY_PING_REASON };

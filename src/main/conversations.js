@@ -111,6 +111,9 @@ async function normalizeCodexRow(r) {
     lastTurnAt: status.lastTurnAt,
     turnId: status.turnId,
     turnType: status.turnType,
+    model: String(r.model || '').trim(),
+    reasoningEffort: String(r.reasoning_effort || '').trim(),
+    modelProvider: String(r.model_provider || '').trim(),
   };
 }
 
@@ -220,11 +223,21 @@ async function querySqliteReadOnly(dbPath, sql, params = []) {
 async function findCodexConversation(threadId) {
   const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
   const dbPath = path.join(codexHome, 'state_5.sqlite');
-  const [row] = await querySqliteReadOnly(
-    dbPath,
-    'SELECT id, name, title, cwd, rollout_path FROM threads WHERE id = ? LIMIT 1',
-    [threadId]
-  );
+  let rows;
+  try {
+    rows = await querySqliteReadOnly(
+      dbPath,
+      'SELECT id, name, title, cwd, rollout_path, model, reasoning_effort, model_provider FROM threads WHERE id = ? LIMIT 1',
+      [threadId]
+    );
+  } catch (_) {
+    rows = await querySqliteReadOnly(
+      dbPath,
+      'SELECT id, name, title, cwd, rollout_path FROM threads WHERE id = ? LIMIT 1',
+      [threadId]
+    );
+  }
+  const [row] = rows;
   if (!row) return null;
   const conversation = await normalizeCodexRow(row);
   conversation.windowTitle = String(row.name || row.title || conversation.title).trim();
@@ -238,6 +251,7 @@ async function listCodexConversations(limit = 100) {
   const sql = `
     SELECT
       t.id, t.name, t.title, t.cwd, t.rollout_path, t.updated_at, t.updated_at_ms,
+      t.model, t.reasoning_effort, t.model_provider,
       t.is_pinned, t.section_position,
       CASE WHEN s.name = 'Pinned' OR t.is_pinned = 1 THEN 1 ELSE 0 END AS is_section_pinned
     FROM threads t
@@ -253,7 +267,26 @@ async function listCodexConversations(limit = 100) {
     const rows = await querySqliteReadOnly(dbPath, sql, [limit]);
     return await Promise.all(rows.map(normalizeCodexRow));
   } catch (_) {
-    return [];
+    try {
+      const fallbackSql = `
+        SELECT
+          t.id, t.name, t.title, t.cwd, t.rollout_path, t.updated_at, t.updated_at_ms,
+          t.is_pinned, t.section_position,
+          CASE WHEN s.name = 'Pinned' OR t.is_pinned = 1 THEN 1 ELSE 0 END AS is_section_pinned
+        FROM threads t
+        LEFT JOIN thread_sections s ON t.thread_section_id = s.id
+        WHERE t.archived = 0
+        ORDER BY
+          CASE WHEN s.name = 'Pinned' OR t.is_pinned = 1 THEN 0 ELSE 1 END ASC,
+          CASE WHEN s.name = 'Pinned' OR t.is_pinned = 1 THEN COALESCE(t.section_position, 999999999) ELSE 0 END ASC,
+          t.updated_at DESC
+        LIMIT ?
+      `;
+      const rows = await querySqliteReadOnly(dbPath, fallbackSql, [limit]);
+      return await Promise.all(rows.map(normalizeCodexRow));
+    } catch (_) {
+      return [];
+    }
   }
 }
 

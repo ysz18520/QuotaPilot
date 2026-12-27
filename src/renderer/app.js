@@ -4,13 +4,15 @@ document.title = `QuotaPilot v${api.version}`;
 let appState = null;
 let activeClient = 'codex';
 let selectedKey = null;
-let editingItemId = null;
+let drafts = {};
+const saving = new Set();
 let logsOpen = false;
 let logsCache = new Map();
 let toastTimer = null;
 let historyIndex = -1; // -1 = not browsing history; 0..N-1 = index in history list
 let historyDraft = '';
 let draftChips = [];
+let renderedChips = '';
 let conclusionRequest = null;
 let progressRequest = null;
 let displayedConclusion = null;
@@ -136,9 +138,191 @@ function getSelectedConversation() {
   return all.find((c) => c.key === selectedKey) || null;
 }
 
+function setModelPresetList(inputId, executor) {
+  const input = $(inputId);
+  if (input) input.setAttribute('list', executor === 'antigravity' ? 'model-presets-agy' : 'model-presets-codex');
+  updateNewConversationEfforts();
+}
+
+function updateNewConversationEfforts() {
+  const spec = findModelSpec($('new-conv-exec').value, $('new-conv-model').value);
+  const select = $('new-conv-effort');
+  const current = select.value;
+  const efforts = spec?.efforts || ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+  select.replaceChildren(new Option('默认', ''));
+  for (const effort of efforts) select.add(new Option(effortLabel(effort), effort));
+  select.value = efforts.includes(current) ? current : '';
+  select.disabled = !efforts.length;
+}
+
+function getModelsForExecutor(executor) {
+  return Array.isArray(appState?.modelCatalog?.[executor]) ? appState.modelCatalog[executor] : [];
+}
+
+function findModelSpec(executor, modelId) {
+  const value = String(modelId || '').trim();
+  if (!value) return null;
+  const models = getModelsForExecutor(executor);
+  return models.find((model) => model.id === value) ||
+    (executor === 'codex' && models.find((model) => model.id === 'codex/' + value)) ||
+    (executor === 'antigravity' ? models.find((model) => value.replace(/-(?:low|medium|high|xhigh)$/, '') === model.id) : null);
+}
+
+function modelLabel(executor, modelId) {
+  const value = String(modelId || '').trim();
+  if (!value) return '';
+  return findModelSpec(executor, value)?.label || value;
+}
+
+function effortLabel(effort) {
+  const labels = {
+    none: 'None',
+    low: 'Low',
+    medium: 'Medium',
+    high: 'High',
+    xhigh: 'XHigh',
+    max: 'Max',
+    ultra: 'Ultra',
+    persistent: 'Persistent',
+  };
+  return labels[effort] || effort;
+}
+
+function conversationNativeModel(conv) {
+  return conv?.model || conv?.queue?.nativeModel || '';
+}
+
+function conversationNativeEffort(conv) {
+  return conv?.reasoningEffort || conv?.queue?.nativeReasoningEffort || '';
+}
+
+function inheritedEffort(conv, modelId) {
+  const spec = findModelSpec(conv.executor, modelId);
+  const suffix = conv.executor === 'antigravity' && modelId.match(/-(low|medium|high|xhigh)$/);
+  const effort = suffix?.[1] || conversationNativeEffort(conv);
+  if (!effort && conv.executor === 'codex' && modelId === conversationNativeModel(conv)) return '';
+  if (spec && !spec.efforts.includes(effort)) return spec.defaultEffort || '';
+  return effort;
+}
+
+function populateConversationModelSelect(conv) {
+  const select = $('conv-opt-model');
+  if (!select || !conv) return;
+  const current = conv.queue?.model || '';
+  const native = conversationNativeModel(conv);
+  const models = getModelsForExecutor(conv.executor).slice();
+  if (current && !models.some((model) => model.id === current)) {
+    models.unshift({ id: current, label: modelLabel(conv.executor, current), efforts: [] });
+  }
+
+  select.innerHTML = '';
+  const inherit = document.createElement('option');
+  inherit.value = '';
+  inherit.textContent = native ? `跟随原对话 · ${modelLabel(conv.executor, native)}` : '跟随原对话';
+  select.appendChild(inherit);
+  for (const model of models) {
+    const option = document.createElement('option');
+    option.value = model.id;
+    option.textContent = model.label || model.id;
+    select.appendChild(option);
+  }
+  select.value = current;
+  if (select.value !== current) select.value = '';
+}
+
+function populateConversationEffortSelect(conv, selectedEffort = null) {
+  const select = $('conv-opt-effort');
+  if (!select || !conv) return;
+  const modelId = $('conv-opt-model')?.value || conversationNativeModel(conv);
+  const spec = findModelSpec(conv.executor, modelId);
+  const nativeEffort = inheritedEffort(conv, modelId);
+  const current = selectedEffort === null ? (conv.queue?.reasoningEffort || '') : selectedEffort;
+  const efforts = spec?.efforts || ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+  select.innerHTML = '';
+  const inherit = document.createElement('option');
+  inherit.value = '';
+  const label = $('conv-opt-model').value && nativeEffort !== conversationNativeEffort(conv) ? '模型默认' : '跟随原对话';
+  inherit.textContent = nativeEffort ? `${label} · ${effortLabel(nativeEffort)}` : label;
+  select.appendChild(inherit);
+  for (const effort of efforts) {
+    const option = document.createElement('option');
+    option.value = effort;
+    option.textContent = effortLabel(effort);
+    select.appendChild(option);
+  }
+  select.value = efforts.includes(current) ? current : '';
+  select.disabled = !efforts.length;
+}
+
+function renderConversationModelSummary(conv) {
+  const el = $('active-conv-model');
+  if (!el || !conv) return;
+  const modelId = conv.queue?.model || conversationNativeModel(conv);
+  const spec = findModelSpec(conv.executor, modelId);
+  const selected = conv.queue?.reasoningEffort;
+  const effort = selected && (!spec || spec.efforts.includes(selected)) ? selected : inheritedEffort(conv, modelId);
+  const text = modelId ? modelLabel(conv.executor, modelId) : '跟随原对话';
+  el.textContent = effort ? `${text} · ${effortLabel(effort)}` : text;
+  el.title = `模型：${text}${effort ? ` · 强度：${effortLabel(effort)}` : ''}`;
+}
+
+function writeDraft(name, value) {
+  const draft = value && { ...value, updatedAt: Date.now() };
+  if (draft) drafts[name] = draft;
+  let saved = false;
+  try {
+    saved = api.writeDraft(name, draft);
+  } catch {
+    // Preserve the in-memory copy, including when the IPC channel has closed.
+  }
+  if (saved && !draft) delete drafts[name];
+  if (!saved) {
+    const message = '草稿写入失败，请保留窗口并重试。';
+    if (name === 'chips') showChipsStatus(message, true);
+    else if (name === 'resume') $('settings-status').textContent = message;
+    else showToast(message);
+  }
+  return saved;
+}
+
+function textDraft(field) {
+  return { text: field.value, start: field.selectionStart, end: field.selectionEnd };
+}
+
+function restoreText(field, draft) {
+  field.value = draft?.text ?? '';
+  field.setSelectionRange(draft?.start ?? field.value.length, draft?.end ?? field.value.length);
+}
+
+function itemDraftName(key, id) {
+  return `item:${key}:${id}`;
+}
+
+async function withSaveButton(button, save) {
+  if (button.disabled) return;
+  const label = button.textContent;
+  button.disabled = true;
+  button.textContent = '保存中…';
+  try {
+    await save();
+  } catch (error) {
+    showToast(`保存失败，请重试。 ${error.message}`);
+  } finally {
+    button.disabled = false;
+    button.textContent = label;
+  }
+}
+
 // ============================================================
 // Render: Left Sidebar Quota Strip & Conversation List
 // ============================================================
+function formatPercent(value) {
+  if (!Number.isFinite(value)) return '未知';
+  if (value > 0 && value < 1) return '<1%';
+  return Math.round(value) + '%';
+}
+
 function renderQuotaCard() {
   if (!appState) return;
   const { quota, quotaLoading, settings } = appState;
@@ -147,6 +331,26 @@ function renderQuotaCard() {
 
   const card = $('codex-hero');
   card.classList.remove('state-ok', 'state-wait', 'state-error');
+
+  if (activeClient === 'antigravity') {
+    const agy = appState.queues[selectedKey]?.agyQuota || appState.agyQuota;
+    const status = $('codex-hero-status');
+    $('codex-countdown').hidden = !agy?.nextResetMs;
+    if (!appState.binaries?.agy || !agy || !appState.agyUsage?.connected) {
+      card.classList.add('state-error');
+      status.textContent = appState.binaries?.agy ? agy?.reason || 'Gemini 额度未同步' : 'agy CLI 未安装';
+      return;
+    }
+    card.classList.add(agy.hasQuota ? 'state-ok' : 'state-wait');
+    status.textContent = agy.hasQuota
+      ? `${agy.label} · 5h 余 ${formatPercent(agy.fiveHour?.remaining)} · 周余 ${formatPercent(agy.weekly?.remaining)}`
+      : agy.reason;
+    if (agy.nextResetMs) {
+      $('countdown-clock').textContent = formatCountdown(agy.nextResetMs);
+      $('countdown-meta').textContent = formatDateTimeShort(agy.nextResetMs) + ' 重置';
+    }
+    return;
+  }
 
   if (!quota) {
     $('codex-hero-status').textContent = '同步 Magpie...';
@@ -194,8 +398,6 @@ function renderConversationList() {
   const qSearch = ($('conv-search').value || '').trim().toLowerCase();
   const onlyQueued = $('filter-queued-only').checked;
   const baseList = activeClient === 'codex' ? codexList : agyList;
-  const legacyIds = new Set(codexList.map((conv) => conv.queue?.legacyThreadId).filter(Boolean));
-
   const filtered = baseList.filter((c) => {
     const activeItems = (c.queue?.items || []).filter((i) => i.status !== 'done');
     if (onlyQueued && activeItems.length === 0 && !c.queue?.continuousMode) return false;
@@ -234,6 +436,8 @@ function renderConversationList() {
       if (head.stopState) queuePill = `<span class="queue-pill waiting">${head.stopState === 'pending' ? '停止中' : '停止待确认'}</span>`;
       else if (c.queue.paused) queuePill = `<span class="queue-pill waiting">暂停 ${activeItems.length}</span>`;
       else if (head.status === 'running') queuePill = `<span class="queue-pill running">执行 ${activeItems.length}</span>`;
+      else if (head.needsConfirmation) queuePill = '<span class="queue-pill waiting">待确认</span>';
+      else if (head.status === 'waiting_desktop') queuePill = '<span class="queue-pill waiting">等待重试</span>';
       else if (head.status === 'waiting_quota' || head.status === 'waiting_idle') queuePill = `<span class="queue-pill waiting">待发 ${activeItems.length}</span>`;
       else if (head.status === 'failed' || head.status === 'waiting_window') queuePill = `<span class="queue-pill failed">暂停 ${activeItems.length}</span>`;
       else queuePill = `<span class="queue-pill queued">${activeItems.length}</span>`;
@@ -249,7 +453,7 @@ function renderConversationList() {
         <div class="conv-item-top">
           <div class="conv-title-wrap">
             ${c.isPinned ? '<span class="pin-mark">📌</span>' : ''}
-            <span class="conv-item-title">${legacyIds.has(c.id) ? '旧分支 · ' : ''}${escapeHtml(c.title)}</span>
+            <span class="conv-item-title">${escapeHtml(c.title)}</span>
           </div>
           <div class="conv-item-badges">
             ${alertBadge}
@@ -274,7 +478,9 @@ function renderConversationList() {
 // ============================================================
 function renderGuardrailStrip() {
   if (!appState) return;
-  const ms = appState.modeStatus || {};
+  const ms = activeClient === 'antigravity'
+    ? appState.queues[selectedKey]?.agyModeStatus || appState.agyModeStatus
+    : appState.modeStatus;
   const strip = $('guardrail-strip');
   const textEl = $('guardrail-strip-text');
   const pill = $('tab-mode-pill');
@@ -311,7 +517,8 @@ function renderGuardrailStrip() {
   textEl.textContent = `${shortText}${clock}`;
 }
 
-function deliveryLabel(item) {
+function deliveryLabel(item, executor) {
+  if (executor === 'antigravity') return 'agy CLI';
   if (item.transport === 'desktop') return 'Codex 窗口';
   if (item.transport === 'cli') return 'Codex CLI';
   return '';
@@ -350,13 +557,14 @@ function showConclusion(threadId, result) {
   renderConclusionText(false);
 }
 
-function renderCodexConclusion(conv, doneItems) {
+function renderConclusion(conv, doneItems) {
   const threadId = conv.executor === 'codex' ? conv.id : null;
   $('btn-open-codex').hidden = !threadId;
-  $('btn-open-legacy').hidden = !conv.queue?.legacyThreadId;
   if (!threadId) {
     conclusionRequest = null;
-    showConclusion(null, null);
+    const latest = doneItems.findLast((item) => item.lastSummary &&
+      (!item.resultThreadId || item.resultThreadId === conv.id));
+    showConclusion(conv.key, latest ? { text: latest.lastSummary, timestamp: latest.finishedAt } : null);
     return;
   }
   const latest = doneItems.findLast((item) => item.resultThreadId === threadId && item.lastSummary);
@@ -382,7 +590,7 @@ function showProgress(text, timestamp, label) {
 }
 
 function renderProgress(conv, head) {
-  if (conv.executor === 'codex' && head?.lastProgress) {
+  if (head?.lastProgress) {
     progressRequest = null;
     const current = head.status === 'running' && head.turnAccepted && head.progressTurnId === head.turnId;
     showProgress(head.lastProgress, head.progressAt, current ? '最新进度' : '上次进度');
@@ -390,7 +598,7 @@ function renderProgress(conv, head) {
   }
   const running = conv.turnType === 'task_started';
   const interrupted = conv.needsContinue || conv.turnType === 'turn_aborted';
-  if (!conv.turnId || (!running && !interrupted) || head?.status === 'running') {
+  if (conv.executor !== 'codex' || !conv.turnId || (!running && !interrupted) || head?.status === 'running') {
     progressRequest = null;
     showProgress();
     return;
@@ -440,9 +648,12 @@ function renderActiveConversation() {
 
   $('active-conv-title').textContent = conv.title;
   $('active-conv-cwd').textContent = conv.cwd || '';
+  renderConversationModelSummary(conv);
   const activeItems = (q.items || []).filter((i) => i.status !== 'done');
   const doneItems = (q.items || []).filter((i) => i.status === 'done');
   const head = activeItems[0];
+  const waitingForDesktop = head?.status === 'waiting_desktop';
+  const headEditing = head && drafts[itemDraftName(conv.key, head.id)];
   const stopping = head?.stopState === 'pending';
   const unconfirmed = head?.stopState === 'unconfirmed';
   const stopLabel = stopping ? '正在停止' : '停止待确认';
@@ -451,15 +662,25 @@ function renderActiveConversation() {
   $('btn-toggle-conv-pause').disabled = Boolean(head?.stopState);
   $('btn-toggle-conv-pause').textContent = head?.stopState ? '已暂停排队' : q.paused ? '恢复' : '暂停';
   renderProgress(conv, head);
-  renderCodexConclusion(conv, doneItems);
+  renderConclusion(conv, doneItems);
 
   const statePill = $('active-conv-state');
+  const issue = $('queue-issue');
+  const mode = conv.executor === 'antigravity' ? q.agyModeStatus || appState.agyModeStatus : appState.modeStatus;
+  const protectedHead = head && !q.paused && head.status !== 'running' && mode?.blocked;
+  const showIssue = head?.status === 'failed' || head?.status?.startsWith('waiting_') || head?.stopState || q.paused;
+  issue.textContent = showIssue && head?.lastError ? head.lastError : protectedHead ? mode.reason : '';
+  issue.hidden = !issue.textContent;
+  issue.classList.toggle('wait', head?.status !== 'failed' || Boolean(head?.needsConfirmation));
   statePill.className = 'state-pill';
   if (head?.stopState) { statePill.classList.add('wait'); statePill.textContent = stopLabel; }
-  else if (q.paused) statePill.textContent = conv.externalBusy ? '排队暂停 · 对话运行中' : '已暂停';
+  else if (headEditing) { statePill.classList.add('wait'); statePill.textContent = '等待保存'; }
+  else if (head?.needsConfirmation) { statePill.classList.add('wait'); statePill.textContent = '发送待确认'; }
+  else if (q.paused || (!summary.schedulerEnabled && head && head.status !== 'running')) statePill.textContent = conv.externalBusy ? '排队暂停 · 对话运行中' : '已暂停';
   else if (head?.status === 'running') { statePill.classList.add('ok'); statePill.textContent = '执行中'; }
+  else if (protectedHead) { statePill.classList.add('wait'); statePill.textContent = '保护暂停'; }
   else if (head?.status === 'waiting_quota') { statePill.classList.add('wait'); statePill.textContent = head.nextRetryAt ? `等 ${formatClock(head.nextRetryAt)}` : '等额度'; }
-  else if (head?.status === 'waiting_idle') { statePill.classList.add('wait'); statePill.textContent = '等桌面端完成'; }
+  else if (head?.status === 'waiting_idle' || waitingForDesktop) { statePill.classList.add('wait'); statePill.textContent = waitingForDesktop ? '等待重试' : '等桌面端完成'; }
   else if (head?.status === 'waiting_window') { statePill.classList.add('alert'); statePill.textContent = '保护暂停'; }
   else if (head?.status === 'failed') { statePill.classList.add('alert'); statePill.textContent = '异常暂停'; }
   else if (conv.externalBusy) { statePill.classList.add('wait'); statePill.textContent = '桌面端运行中'; }
@@ -468,7 +689,8 @@ function renderActiveConversation() {
 
   $('active-queue-counter').textContent = activeItems.length > 0 || doneItems.length > 0 ? `待发 ${activeItems.length} / 已完 ${doneItems.length}` : '';
 
-  if (document.activeElement !== $('conv-continue-prompt') && document.activeElement !== $('conv-max-rounds')) {
+  const loopDraft = drafts[`loop:${conv.key}`];
+  if (!loopDraft) {
     $('conv-continuous').checked = Boolean(q.continuousMode);
     $('autoloop-config').hidden = !q.continuousMode;
     $('conv-continue-prompt').value = q.continuePrompt || appState.settings.defaultContinuePrompt || '';
@@ -480,51 +702,54 @@ function renderActiveConversation() {
   if (activeItems.length === 0) {
     itemsEl.innerHTML = `<div class="queue-empty-hint">暂无排队指令，在下方输入或点快捷按钮添加</div>`;
   } else {
-    itemsEl.innerHTML = activeItems
+    const template = document.createElement('template');
+    template.innerHTML = activeItems
       .map((item, idx) => {
         const num = idx + 1;
+        const isEditing = Boolean(drafts[itemDraftName(conv.key, item.id)]);
         let statusLabel = '';
         if (item.stopState) statusLabel = stopLabel;
-        else if (item.status === 'running' && conv.executor === 'codex') {
-          const route = deliveryLabel(item);
+        else if (isEditing) statusLabel = '编辑中';
+        else if (item.needsConfirmation) statusLabel = '待确认';
+        else if (item.status === 'running') {
+          const route = deliveryLabel(item, conv.executor);
           statusLabel = route ? route + (item.turnAccepted ? ' · 已收到，执行中' : ' · 等待确认') : '正在检测 Codex';
         }
-        else if (item.status === 'running') statusLabel = '执行中';
         else if (q.paused || !summary.schedulerEnabled) statusLabel = '已暂停';
         else if (item.status === 'waiting_quota') statusLabel = item.nextRetryAt ? `等 ${formatClock(item.nextRetryAt)} (${formatCountdown(Date.parse(item.nextRetryAt))})` : '等额度';
         else if (item.status === 'waiting_idle') statusLabel = '等桌面端完成';
+        else if (item.status === 'waiting_desktop') statusLabel = '等待重试';
         else if (item.status === 'waiting_window') statusLabel = '保护暂停';
         else if (item.status === 'failed') statusLabel = '失败';
-        else if (appState.modeStatus?.blocked) statusLabel = '等待保护结束';
+        else if (mode?.blocked) statusLabel = '等待保护结束';
         else statusLabel = idx === 0 ? '即将发送' : `等 #${num - 1} 完成`;
 
-        const isEditing = editingItemId === item.id;
         const buttons = [];
         if (item.status === 'running') {
-          if (!stopping) buttons.push(`<button class="btn-danger-ghost" data-act="stopRun">${unconfirmed ? '重试停止' : '停止'}</button>`);
-        } else {
-          if (idx > 0) buttons.push(`<button class="btn-mini" data-act="up" data-id="${item.id}">↑</button>`);
-          if (idx < activeItems.length - 1) buttons.push(`<button class="btn-mini" data-act="down" data-id="${item.id}">↓</button>`);
-          if (item.status === 'failed') buttons.push(`<button class="btn-mini btn-mini-accent" data-act="retry" data-id="${item.id}">重试</button>`);
-          else if (idx === 0) buttons.push(`<button class="btn-mini" data-act="runNow" data-id="${item.id}">立即发</button>`);
-          if (!isEditing) buttons.push(`<button class="btn-mini" data-act="edit" data-id="${item.id}">编辑</button>`);
-          buttons.push(`<button class="btn-danger-ghost" data-act="remove" data-id="${item.id}">删</button>`);
+          if (!stopping) buttons.push(`<button type="button" class="btn-danger-ghost" data-act="stopRun">${unconfirmed ? '重试停止' : '停止'}</button>`);
+        } else if (!isEditing) {
+          if (idx > 0) buttons.push('<button type="button" class="btn-mini" data-act="up">↑</button>');
+          if (idx < activeItems.length - 1) buttons.push('<button type="button" class="btn-mini" data-act="down">↓</button>');
+          if (item.status === 'failed') buttons.push(`<button type="button" class="btn-mini btn-mini-accent" data-act="retry">${item.needsConfirmation ? '核对后重试' : '重试'}</button>`);
+          else if (idx === 0) buttons.push('<button type="button" class="btn-mini" data-act="runNow">立即发</button>');
+          buttons.push('<button type="button" class="btn-mini" data-act="edit">编辑</button>');
+          buttons.push('<button type="button" class="btn-danger-ghost" data-act="remove">删</button>');
         }
 
         const bodyHtml = isEditing
-          ? `<textarea class="q-edit-area" id="edit-ta-${item.id}" rows="3">${escapeHtml(item.text)}</textarea>
+          ? `<textarea class="q-edit-area" id="edit-ta-${item.id}" rows="3"></textarea>
              <div style="display:flex; gap:6px; justify-content:flex-end;">
-               <button class="btn-mini" data-act="cancelEdit">取消</button>
-               <button class="btn-mini btn-mini-accent" data-act="saveEdit" data-id="${item.id}">保存</button>
+               <button type="button" class="btn-mini" data-act="cancelEdit">放弃修改</button>
+               <button type="button" class="btn-mini btn-mini-accent" data-act="saveEdit">保存</button>
              </div>`
           : `<div class="q-text">${escapeHtml(item.text)}</div>`;
 
-        const noteHtml = item.lastError
+        const noteHtml = item.lastError && !(idx === 0 && showIssue)
           ? `<div class="q-note ${item.status === 'failed' || item.status === 'waiting_window' ? 'error' : ''}">${escapeHtml(item.lastError)}</div>`
           : '';
 
         return `
-          <div class="q-item status-${item.status}">
+          <div class="q-item status-${item.status}" data-id="${item.id}">
             <div class="q-item-head">
               <div class="q-item-left">
                 <span class="q-num">#${num}</span>
@@ -540,32 +765,33 @@ function renderActiveConversation() {
       })
       .join('');
 
-    itemsEl.querySelectorAll('button[data-act]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const act = btn.getAttribute('data-act');
-        const id = btn.getAttribute('data-id');
-        if (act === 'up') { appState = await api.moveItem(conv.key, id, 'up'); renderAll(); }
-        else if (act === 'down') { appState = await api.moveItem(conv.key, id, 'down'); renderAll(); }
-        else if (act === 'remove') { appState = await api.removeItem(conv.key, id); renderAll(); }
-        else if (act === 'retry') { appState = await api.retryItem(conv.key, id); renderAll(); }
-        else if (act === 'runNow') {
-          const res = await api.runItemNow(conv.key, id);
-          appState = res.state;
-          if (!res.ok) showToast(res.error);
-          renderAll();
-        } else if (act === 'stopRun') { await api.stopQueueRun(conv.key); }
-        else if (act === 'edit') { editingItemId = id; renderActiveConversation(); }
-        else if (act === 'cancelEdit') { editingItemId = null; renderActiveConversation(); }
-        else if (act === 'saveEdit') {
-          const val = $(`edit-ta-${id}`)?.value?.trim();
-          if (val) appState = await api.updateItem(conv.key, id, {
-            text: val, wasInterrupted: false, lastProgress: '', progressAt: null, progressTurnId: null,
-          });
-          editingItemId = null;
-          renderAll();
+    // Keep live editors mounted across refreshes, including during IME input and clicks.
+    if (itemsEl.dataset.key !== conv.key) itemsEl.replaceChildren();
+    itemsEl.dataset.key = conv.key;
+    const ids = new Set(activeItems.map((item) => item.id));
+    for (const row of [...itemsEl.children]) {
+      if (!ids.has(row.dataset.id)) row.remove();
+    }
+    for (const [index, row] of [...template.content.children].entries()) {
+      const old = itemsEl.children[index];
+      const field = row.querySelector('textarea');
+      if (old?.dataset.id === row.dataset.id) {
+        if (field && old.querySelector('textarea')) {
+          old.firstElementChild.replaceWith(row.firstElementChild);
+          continue;
         }
-      });
-    });
+        if (old.isEqualNode(row)) continue;
+        old.replaceWith(row);
+      } else {
+        itemsEl.insertBefore(row, old || null);
+      }
+      if (field) {
+        const name = itemDraftName(conv.key, row.dataset.id);
+        restoreText(field, drafts[name]);
+        field.readOnly = saving.has(name);
+      }
+    }
+    while (itemsEl.children.length > activeItems.length) itemsEl.lastElementChild.remove();
   }
 
   const doneDrawer = $('done-drawer');
@@ -578,11 +804,10 @@ function renderActiveConversation() {
       .slice()
       .reverse()
       .map((d) => {
-        const legacy = d.resultThreadId && d.resultThreadId === q.legacyThreadId;
-        const answer = conv.executor === 'codex' && d.resultThreadId && d.lastSummary
+        const answer = d.lastSummary && (conv.executor === 'antigravity' || d.resultThreadId)
           ? `<div class="conclusion-text">${escapeHtml(d.lastSummary)}</div>` : '';
         return `<div class="done-item">
-          <div>✓ ${legacy ? '旧分支 · ' : ''}${deliveryLabel(d) ? deliveryLabel(d) + ' · ' : ''}${escapeHtml(d.text.slice(0, 120))}${d.text.length > 120 ? '…' : ''}${answer}</div>
+          <div>✓ ${deliveryLabel(d, conv.executor) ? deliveryLabel(d, conv.executor) + ' · ' : ''}${escapeHtml(d.text.slice(0, 120))}${d.text.length > 120 ? '…' : ''}${answer}</div>
           <span class="mono-num">${formatDateTimeShort(d.finishedAt)}</span>
         </div>`;
       })
@@ -598,6 +823,10 @@ function renderQuickChips() {
   const container = $('quick-chips');
   if (!container || !appState) return;
   const chips = Array.isArray(appState.settings?.quickChips) ? appState.settings.quickChips : [];
+  $('btn-manage-chips').textContent = drafts.chips ? '✎ 管理 · 草稿' : '✎ 管理';
+  const signature = JSON.stringify(chips);
+  if (renderedChips === signature) return;
+  renderedChips = signature;
   container.innerHTML = chips
     .map(
       (c) =>
@@ -614,6 +843,16 @@ function renderQuickChips() {
   });
 }
 
+function showChipsStatus(text, error = false) {
+  $('chips-status').textContent = text;
+  $('chips-status').classList.toggle('error', error);
+}
+
+function saveChipDraft(field) {
+  const cursor = field && { idx: field.dataset.idx, field: field.dataset.chipField, start: field.selectionStart, end: field.selectionEnd };
+  if (writeDraft('chips', { chips: structuredClone(draftChips), cursor })) showChipsStatus('草稿已保存到本机');
+}
+
 function renderChipsEditor() {
   const listEl = $('chips-editor-list');
   if (!listEl) return;
@@ -627,16 +866,18 @@ function renderChipsEditor() {
           ${idx < draftChips.length - 1 ? `<button type="button" class="btn-mini" data-chip-move="down" data-idx="${idx}">↓</button>` : ''}
           <button type="button" class="btn-danger-ghost" data-chip-del="${idx}">删除</button>
         </div>
-        <textarea rows="2" data-chip-field="text" data-idx="${idx}" placeholder="点击该按钮时发送的完整指令...">${escapeHtml(c.text)}</textarea>
+        <textarea rows="2" data-chip-field="text" data-idx="${idx}" placeholder="点击该按钮时发送的完整指令..."></textarea>
       </div>`
     )
     .join('');
 
   listEl.querySelectorAll('[data-chip-field]').forEach((el) => {
+    el.value = draftChips[Number(el.dataset.idx)][el.dataset.chipField];
     el.addEventListener('input', () => {
       const idx = Number(el.getAttribute('data-idx'));
       const field = el.getAttribute('data-chip-field');
       if (draftChips[idx]) draftChips[idx][field] = el.value;
+      saveChipDraft(el);
     });
   });
 
@@ -649,6 +890,7 @@ function renderChipsEditor() {
       const tmp = draftChips[idx];
       draftChips[idx] = draftChips[target];
       draftChips[target] = tmp;
+      saveChipDraft();
       renderChipsEditor();
     });
   });
@@ -657,6 +899,7 @@ function renderChipsEditor() {
     btn.addEventListener('click', () => {
       const idx = Number(btn.getAttribute('data-chip-del'));
       draftChips.splice(idx, 1);
+      saveChipDraft();
       renderChipsEditor();
     });
   });
@@ -697,7 +940,7 @@ function renderPoolAndModes() {
 
   const daysStr = (wd.workDays || [1, 2, 3, 4, 5]).map((d) => `周${WEEKDAY_NAMES[d]}`).join(' ');
   const secondRound = wd.pingSecondRound !== false ? ` · 重置 ${wd.pingAfterResetMinutes || 1} 分钟后续点` : '';
-  const pingSummary = wd.autoPingEnabled !== false ? `自动打点「${wd.pingPrompt || '你好'}」${secondRound}` : '未开打点';
+  const pingSummary = wd.autoPingEnabled !== false ? `Codex 自动打点「${wd.pingPrompt || '你好'}」${secondRound}` : '未开打点';
   $('workday-summary-line').textContent = `${daysStr} · ${wd.workStart || '10:00'}–${wd.offWork || '18:00'} 保护 · ${pingSummary}`;
 
   $('btn-ping-now').disabled = Boolean(appState.pingStatus?.busy);
@@ -722,7 +965,7 @@ function renderPoolAndModes() {
           .map((w) => {
             const fillCls = w.used >= 100 ? 'full' : w.used >= 80 ? 'warn' : '';
             return `
-              <div class="window-meta"><span>${escapeHtml(w.name)} ${w.used}%</span><span>${w.resetsAt ? formatClock(w.resetsAt) : ''}</span></div>
+              <div class="window-meta"><span>${escapeHtml(w.name)} 已用 ${formatPercent(w.used)}</span><span>${w.resetsAt ? formatDateTimeShort(w.resetsAt) : ''}</span></div>
               <div class="bar-track"><div class="bar-fill ${fillCls}" style="width:${Math.min(100, w.used)}%"></div></div>`;
           })
           .join('');
@@ -784,15 +1027,17 @@ function renderPoolAndModes() {
   // Gemini / Antigravity Direct Quota (via official `agy usage --json`, NO Magpie needed!)
   const agyUsage = appState.agyUsage;
   $('agy-cli-badge').textContent = appState.binaries?.agy ? 'agy CLI 已就绪' : 'agy CLI 未安装';
+  $('btn-agy-refresh').textContent = appState.quotaLoading ? '刷新中...' : '刷新额度';
+  $('btn-agy-refresh').disabled = appState.quotaLoading || !appState.binaries?.agy;
   const gemBody = $('pool-gemini-body');
 
   if (agyUsage && agyUsage.installed && agyUsage.connected) {
     const wins = (agyUsage.windows || [])
       .map((w) => {
-        const fillCls = w.used >= 100 ? 'full' : w.used >= 80 ? 'warn' : '';
+        const fillCls = w.remaining <= 0 ? 'full' : w.remaining <= 20 ? 'warn' : '';
         return `
-          <div class="window-meta"><span>${escapeHtml(w.name)} ${w.used}%</span><span>${w.resetsAt ? formatClock(w.resetsAt) : escapeHtml(w.display || '')}</span></div>
-          <div class="bar-track"><div class="bar-fill ${fillCls}" style="width:${Math.min(100, w.used)}%"></div></div>`;
+          <div class="window-meta"><span>${escapeHtml(w.name)} · 剩余 ${escapeHtml(formatPercent(w.remaining))}</span><span>${w.resetsAt ? `重置 ${formatDateTimeShort(w.resetsAt)}` : escapeHtml(w.display || '')}</span></div>
+          <div class="bar-track"><div class="bar-fill ${fillCls}" style="width:${Math.min(100, Math.max(0, w.remaining))}%"></div></div>`;
       })
       .join('');
     const summaryBlock = !wins && agyUsage.summaryText
@@ -806,6 +1051,7 @@ function renderPoolAndModes() {
         </div>
         ${wins}
         ${summaryBlock}
+        <div class="ping-log">${escapeHtml(appState.agyPingReason)}</div>
       </div>`;
   } else if (appState.binaries?.agy) {
     gemBody.innerHTML = `
@@ -863,11 +1109,13 @@ function populateSettingsModal() {
   $('set-codex-path').value = s.codexPath || '';
   $('set-agy-path').value = s.agyPath || '';
   $('set-poll-interval').value = s.pollIntervalSeconds || 60;
+  $('set-desktop-attempts').value = s.desktopMaxAttempts || 3;
   $('set-reset-buffer').value = s.resetBufferSeconds || 30;
   $('set-agy-cooldown').value = s.antigravityCooldownMinutes || 15;
   $('set-codex-perm').value = s.defaultCodexPermission || 'approve-for-me';
   $('set-agy-mode').value = s.defaultAgyMode || 'auto';
-  $('set-resume-prompt').value = s.resumePrompt || '';
+  restoreText($('set-resume-prompt'), drafts.resume || { text: s.resumePrompt || '' });
+  $('settings-status').textContent = drafts.resume ? '已恢复续跑指令草稿' : '';
   $('set-ignore-free').checked = s.ignoreFreeAccounts !== false;
   $('set-minimize-tray').checked = s.minimizeToTray !== false;
   $('set-notifications').checked = s.desktopNotifications !== false;
@@ -875,19 +1123,36 @@ function populateSettingsModal() {
 }
 
 async function selectConversation(key) {
+  if (selectedKey === key) return;
   selectedKey = key;
-  editingItemId = null;
+  historyIndex = -1;
+  historyDraft = '';
+  const composerDraft = drafts[`composer:${key}`];
+  const loopDraft = drafts[`loop:${key}`];
+  restoreText($('composer-input'), composerDraft);
+  $('composer-input').readOnly = saving.has(`composer:${key}`);
+  $('btn-enqueue').disabled = $('composer-input').readOnly;
+  if (loopDraft) {
+    $('conv-continuous').checked = loopDraft.enabled;
+    $('autoloop-config').hidden = !loopDraft.enabled;
+    restoreText($('conv-continue-prompt'), loopDraft);
+    $('conv-max-rounds').value = loopDraft.rounds;
+  }
   conclusionRequest = null;
   progressRequest = null;
   $('queue-scroll').scrollTop = 0;
   $('done-drawer').open = false;
   $('conv-options-drawer').hidden = true;
-  const logs = await api.getLogs(key);
-  logsCache.set(key, logs);
-  if (selectedKey !== key) return;
+  renderQuotaCard();
+  renderGuardrailStrip();
   renderConversationList();
   renderActiveConversation();
-  $('composer-input').focus();
+  const editor = $('queue-items').querySelector('textarea');
+  if (editor || composerDraft || loopDraft) showToast('已恢复本地草稿');
+  (editor || $('composer-input')).focus();
+  const logs = await api.getLogs(key);
+  logsCache.set(key, logs);
+  if (selectedKey === key) renderMiniLogs();
 }
 
 function buildMetaForConv(conv) {
@@ -899,6 +1164,8 @@ function buildMetaForConv(conv) {
     title: conv.title,
     workDir: conv.cwd,
     rolloutPath: conv.rolloutPath || '',
+    nativeModel: conversationNativeModel(conv),
+    nativeReasoningEffort: conversationNativeEffort(conv),
   };
 }
 
@@ -913,20 +1180,102 @@ function renderAll() {
 // ============================================================
 // Event Wiring
 // ============================================================
+async function handleQueueAction(event) {
+  const button = event.target.closest('button[data-act]');
+  const conv = getSelectedConversation();
+  if (!button || !conv) return;
+  const act = button.dataset.act;
+  const row = button.closest('.q-item');
+  const id = row.dataset.id;
+  const item = conv.queue?.items.find((entry) => entry.id === id);
+  const name = itemDraftName(conv.key, id);
+  if (!item || saving.has(name)) return;
+  if (act === 'edit') {
+    if (!writeDraft(name, { text: item.text })) {
+      delete drafts[name];
+      return;
+    }
+    renderActiveConversation();
+    $(`edit-ta-${id}`)?.focus();
+    return;
+  }
+  if (act === 'cancelEdit') {
+    if (writeDraft(name, null)) renderActiveConversation();
+    return;
+  }
+  if (act === 'saveEdit') {
+    const field = row.querySelector('textarea');
+    const text = field.value.trim();
+    if (!text) return showToast('指令不能为空');
+    saving.add(name);
+    field.readOnly = true;
+    try {
+      await withSaveButton(button, async () => {
+        const res = await api.updateItem(conv.key, id, { text });
+        if (!res.ok) return showToast(res.error);
+        delete drafts[name];
+        appState = res.state;
+        renderAll();
+        showToast('排队指令已保存');
+      });
+    } finally {
+      saving.delete(name);
+      field.readOnly = false;
+      if (selectedKey === conv.key && drafts[name]) $(`edit-ta-${id}`)?.removeAttribute('readonly');
+    }
+    return;
+  }
+  if (act === 'up' || act === 'down') appState = await api.moveItem(conv.key, id, act);
+  else if (act === 'remove') appState = await api.removeItem(conv.key, id);
+  else if (act === 'retry') {
+    if (item.needsConfirmation && !confirm('已核对原对话，确认需要重新发送这条指令？')) return;
+    appState = await api.retryItem(conv.key, id);
+  } else if (act === 'runNow') {
+    const res = await api.runItemNow(conv.key, id);
+    appState = res.state;
+    if (!res.ok) showToast(res.error);
+  } else if (act === 'stopRun') await api.stopQueueRun(conv.key);
+  renderAll();
+}
+
+function saveComposerDraft() {
+  const field = $('composer-input');
+  if (selectedKey && !field.readOnly) writeDraft(`composer:${selectedKey}`, field.value ? textDraft(field) : null);
+}
+
 async function submitComposerText(textOverride = null) {
   const conv = getSelectedConversation();
   if (!conv) return;
-  const text = (textOverride ?? $('composer-input').value).trim();
-  if (!text) return;
-  const res = await api.enqueuePrompt(buildMetaForConv(conv), text);
-  appState = res.state;
-  if (textOverride === null) {
-    $('composer-input').value = '';
-    historyIndex = -1;
-    historyDraft = '';
+  const name = `composer:${conv.key}`;
+  const field = $('composer-input');
+  const text = (textOverride ?? field.value).trim();
+  if (!text || saving.has(name)) return;
+  saving.add(name);
+  field.readOnly = true;
+  $('btn-enqueue').disabled = true;
+  try {
+    const res = await api.enqueuePrompt(buildMetaForConv(conv), text, textOverride === null);
+    if (!res.item?.id) throw new Error('未收到入队确认');
+    appState = res.state;
+    if (textOverride === null) {
+      delete drafts[name];
+      if (selectedKey === conv.key) {
+        field.value = '';
+        historyIndex = -1;
+        historyDraft = '';
+      }
+    }
+    renderAll();
+    if (selectedKey === conv.key) $('queue-scroll').scrollTop = $('queue-scroll').scrollHeight;
+  } catch (error) {
+    showToast(`加入排队失败，请重试。 ${error.message}`);
+  } finally {
+    saving.delete(name);
+    if (selectedKey === conv.key) {
+      field.readOnly = false;
+      $('btn-enqueue').disabled = false;
+    }
   }
-  renderAll();
-  $('queue-scroll').scrollTop = $('queue-scroll').scrollHeight;
 }
 
 function getCombinedHistory() {
@@ -961,11 +1310,17 @@ function bindEvents() {
     appState = await api.refreshQuota();
     renderAll();
   });
+  $('btn-agy-refresh').addEventListener('click', async () => {
+    appState = await api.refreshQuota();
+    renderAll();
+  });
 
   document.querySelectorAll('.client-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
       activeClient = btn.getAttribute('data-client');
       document.querySelectorAll('.client-tab').forEach((b) => b.classList.toggle('active', b === btn));
+      renderQuotaCard();
+      renderGuardrailStrip();
       renderConversationList();
     });
   });
@@ -981,6 +1336,7 @@ function bindEvents() {
   $('btn-new-conv').addEventListener('click', () => {
     $('new-conv-form').reset();
     $('new-conv-exec').value = activeClient;
+    setModelPresetList('new-conv-model', activeClient);
     $('new-conv-modal').hidden = false;
     $('new-conv-title').focus();
   });
@@ -996,6 +1352,8 @@ function bindEvents() {
       executor: $('new-conv-exec').value,
       title: $('new-conv-title').value.trim(),
       workDir: $('new-conv-cwd').value.trim(),
+      model: $('new-conv-model').value.trim(),
+      reasoningEffort: $('new-conv-effort').value,
     });
     $('new-conv-modal').hidden = true;
     activeClient = created.executor;
@@ -1003,6 +1361,10 @@ function bindEvents() {
     appState = await api.getState();
     await selectConversation(created.key);
   });
+  $('new-conv-exec').addEventListener('change', (e) => {
+    setModelPresetList('new-conv-model', e.target.value);
+  });
+  $('new-conv-model').addEventListener('input', updateNewConversationEfforts);
 
   // Settings Gear Modal
   $('btn-open-settings').addEventListener('click', () => {
@@ -1012,7 +1374,10 @@ function bindEvents() {
   $('btn-close-settings').addEventListener('click', () => ($('settings-modal').hidden = true));
   $('btn-cancel-settings').addEventListener('click', () => ($('settings-modal').hidden = true));
   $('settings-modal').addEventListener('click', (e) => {
-    if (e.target === $('settings-modal')) $('settings-modal').hidden = true;
+    if (e.target === $('settings-modal') && !drafts.resume) $('settings-modal').hidden = true;
+  });
+  $('set-resume-prompt').addEventListener('input', (event) => {
+    if (writeDraft('resume', textDraft(event.target))) $('settings-status').textContent = '续跑指令草稿已保存';
   });
 
   // Global scheduler controls
@@ -1031,16 +1396,9 @@ function bindEvents() {
   $('btn-expand-conclusion').addEventListener('click', (event) => {
     renderConclusionText(event.currentTarget.getAttribute('aria-expanded') !== 'true');
   });
-  for (const buttonId of ['btn-open-codex', 'btn-open-legacy']) {
-    $(buttonId).addEventListener('click', async () => {
-      const conv = getSelectedConversation();
-      const threadId = buttonId === 'btn-open-legacy' ? conv?.queue?.legacyThreadId : conv?.id;
-      if (threadId && !(await api.openCodexThread(threadId))) showToast('无法打开 Codex 对话');
-    });
-  }
-  $('btn-open-conv-dir').addEventListener('click', () => {
+  $('btn-open-codex').addEventListener('click', async () => {
     const conv = getSelectedConversation();
-    if (conv?.cwd) api.openPath(conv.cwd);
+    if (conv?.id && !(await api.openCodexThread(conv.id))) showToast('无法打开 Codex 对话');
   });
   $('btn-toggle-conv-pause').addEventListener('click', async () => {
     const conv = getSelectedConversation();
@@ -1054,25 +1412,42 @@ function bindEvents() {
     const drawer = $('conv-options-drawer');
     drawer.hidden = !drawer.hidden;
     if (!drawer.hidden) {
-      $('conv-opt-model').value = conv.queue?.model || '';
-      $('conv-opt-effort').value = conv.queue?.reasoningEffort || '';
-      $('conv-opt-perm').value = conv.queue?.permissionMode || '';
+      populateConversationModelSelect(conv);
+      populateConversationEffortSelect(conv);
+      const permissions = $('conv-opt-perm');
+      const source = conv.executor === 'antigravity' ? $('set-agy-mode') : $('set-codex-perm');
+      permissions.replaceChildren(new Option('默认', ''));
+      for (const option of source.options) permissions.add(new Option(option.text, option.value));
+      permissions.value = conv.queue?.permissionMode || '';
+      if (permissions.selectedIndex < 0) permissions.value = '';
+      const nativeModel = conversationNativeModel(conv);
+      const nativeEffort = conversationNativeEffort(conv);
+      $('conv-model-hint').textContent = nativeModel
+        ? `当前原对话为 ${modelLabel(conv.executor, nativeModel)}${nativeEffort ? ` · ${effortLabel(nativeEffort)}` : ''}。清空选择即可跟随原对话。选择覆盖模型或强度后仍写入同一个原对话。`
+        : '当前对话没有可读取的模型信息，清空选择会使用客户端默认值。';
     }
   });
-  $('btn-save-conv-options').addEventListener('click', async () => {
+  $('conv-opt-model').addEventListener('change', () => {
+    const conv = getSelectedConversation();
+    if (conv) populateConversationEffortSelect(conv, $('conv-opt-effort').value);
+  });
+  $('btn-save-conv-options').addEventListener('click', (event) => {
     const conv = getSelectedConversation();
     if (!conv) return;
-    appState = await api.updateQueueSettings(
-      conv.key,
-      {
-        model: $('conv-opt-model').value.trim(),
-        reasoningEffort: $('conv-opt-effort').value,
-        permissionMode: $('conv-opt-perm').value,
-      },
-      buildMetaForConv(conv)
-    );
-    $('conv-options-drawer').hidden = true;
-    renderAll();
+    withSaveButton(event.currentTarget, async () => {
+      appState = await api.updateQueueSettings(
+        conv.key,
+        {
+          model: $('conv-opt-model').value.trim(),
+          reasoningEffort: $('conv-opt-effort').value,
+          permissionMode: $('conv-opt-perm').value,
+        },
+        buildMetaForConv(conv)
+      );
+      if (selectedKey === conv.key) $('conv-options-drawer').hidden = true;
+      renderAll();
+      showToast('模型设置已保存');
+    });
   });
   $('btn-delete-virtual').addEventListener('click', async () => {
     const conv = getSelectedConversation();
@@ -1093,43 +1468,70 @@ function bindEvents() {
     renderAll();
   });
 
-  // Auto-loop
-  $('conv-continuous').addEventListener('change', async () => {
+  $('queue-items').addEventListener('click', handleQueueAction);
+  $('queue-items').addEventListener('input', (event) => {
+    const field = event.target;
+    if (!field.matches('.q-edit-area')) return;
+    writeDraft(itemDraftName(selectedKey, field.closest('.q-item').dataset.id), textDraft(field));
+  });
+
+  function saveLoopDraft() {
+    writeDraft(`loop:${selectedKey}`, {
+      ...textDraft($('conv-continue-prompt')),
+      enabled: $('conv-continuous').checked,
+      rounds: $('conv-max-rounds').value,
+    });
+  }
+  $('conv-continue-prompt').addEventListener('input', saveLoopDraft);
+  $('conv-max-rounds').addEventListener('input', saveLoopDraft);
+
+  function saveLoopSettings() {
     const conv = getSelectedConversation();
     if (!conv) return;
+    const name = `loop:${conv.key}`;
     const enabled = $('conv-continuous').checked;
     $('autoloop-config').hidden = !enabled;
-    appState = await api.updateQueueSettings(
-      conv.key,
-      {
-        continuousMode: enabled,
-        continuePrompt: $('conv-continue-prompt').value.trim(),
-        maxAutoRounds: Math.max(0, Number($('conv-max-rounds').value) || 0),
-      },
-      buildMetaForConv(conv)
-    );
-    renderAll();
-  });
-  $('btn-save-autoloop').addEventListener('click', async () => {
-    const conv = getSelectedConversation();
-    if (!conv) return;
-    appState = await api.updateQueueSettings(
-      conv.key,
-      {
-        continuousMode: $('conv-continuous').checked,
-        continuePrompt: $('conv-continue-prompt').value.trim(),
-        maxAutoRounds: Math.max(0, Number($('conv-max-rounds').value) || 0),
-      },
-      buildMetaForConv(conv)
-    );
-    renderAll();
-    showToast('已保存');
-  });
+    if (enabled && (!$('conv-max-rounds').value || !$('conv-max-rounds').checkValidity())) {
+      showToast('请填写 0 到 200 的整数，0 表示不限轮数');
+      return;
+    }
+    withSaveButton($('btn-save-autoloop'), async () => {
+      $('conv-continuous').disabled = true;
+      $('conv-continue-prompt').readOnly = true;
+      $('conv-max-rounds').readOnly = true;
+      try {
+        appState = await api.updateQueueSettings(
+          conv.key,
+          {
+            continuousMode: enabled,
+            continuePrompt: $('conv-continue-prompt').value.trim(),
+            maxAutoRounds: Math.max(0, Number($('conv-max-rounds').value) || 0),
+          },
+          buildMetaForConv(conv)
+        );
+        delete drafts[name];
+        renderAll();
+        showToast('循环设置已保存');
+      } catch (error) {
+        if (selectedKey === conv.key) {
+          $('conv-continuous').checked = Boolean(conv.queue?.continuousMode);
+          $('autoloop-config').hidden = !$('conv-continuous').checked;
+        }
+        throw error;
+      } finally {
+        $('conv-continuous').disabled = false;
+        $('conv-continue-prompt').readOnly = false;
+        $('conv-max-rounds').readOnly = false;
+      }
+    });
+  }
+  $('conv-continuous').addEventListener('change', saveLoopSettings);
+  $('btn-save-autoloop').addEventListener('click', saveLoopSettings);
 
   // Composer: Enter sends, Shift+Enter inserts newline, ArrowUp/ArrowDown recalls sent history!
   $('btn-enqueue').addEventListener('click', () => submitComposerText());
   $('composer-input').addEventListener('keydown', (e) => {
-    if (e.isComposing || e.keyCode === 229) return;
+    if (e.isComposing || e.keyCode === 229 || e.target.readOnly) return;
     const ta = $('composer-input');
 
     // Enter (without Shift) -> send to queue; Shift+Enter -> newline
@@ -1180,42 +1582,85 @@ function bindEvents() {
 
   $('composer-input').addEventListener('input', () => {
     historyIndex = -1;
+    saveComposerDraft();
   });
 
   // Manage Quick Chips modal
+  const chipsModal = $('chips-modal');
+  function closeChips() {
+    chipsModal.hidden = true;
+    renderQuickChips();
+  }
   $('btn-manage-chips').addEventListener('click', () => {
-    draftChips = (appState?.settings?.quickChips || []).map((c) => ({ ...c }));
+    const saved = drafts.chips;
+    draftChips = structuredClone(saved?.chips ?? appState.settings.quickChips ?? []);
     renderChipsEditor();
-    $('chips-modal').hidden = false;
+    chipsModal.hidden = false;
+    showChipsStatus(saved ? '已恢复上次编辑的草稿' : '');
+    if (saved?.cursor) {
+      const { idx, field, start, end } = saved.cursor;
+      const el = chipsModal.querySelector(`[data-idx="${idx}"][data-chip-field="${field}"]`);
+      el?.focus();
+      el?.setSelectionRange(start, end);
+    }
   });
-  $('btn-close-chips').addEventListener('click', () => ($('chips-modal').hidden = true));
-  $('btn-cancel-chips').addEventListener('click', () => ($('chips-modal').hidden = true));
-  $('chips-modal').addEventListener('click', (e) => {
-    if (e.target === $('chips-modal')) $('chips-modal').hidden = true;
+  $('btn-close-chips').addEventListener('click', closeChips);
+  $('btn-cancel-chips').addEventListener('click', () => {
+    if (!drafts.chips || writeDraft('chips', null)) closeChips();
+  });
+  chipsModal.addEventListener('click', (e) => {
+    if (e.target === chipsModal && !drafts.chips && !chipsModal.inert) closeChips();
   });
   $('btn-add-chip').addEventListener('click', () => {
     draftChips.push({ id: `chip-${Date.now().toString(36)}`, label: '', text: '' });
+    saveChipDraft();
     renderChipsEditor();
+    $('chips-editor-list').lastElementChild.querySelector('input').focus();
   });
   $('btn-save-chips').addEventListener('click', async () => {
-    const cleaned = draftChips
-      .map((c) => ({
-        id: c.id || `chip-${Math.random().toString(36).slice(2, 8)}`,
-        label: String(c.label || '').trim(),
-        text: String(c.text || '').trim(),
-      }))
-      .filter((c) => c.label && c.text);
-    appState = await api.updateSettings({ quickChips: cleaned });
-    $('chips-modal').hidden = true;
-    renderQuickChips();
-    showToast(`已保存 ${cleaned.length} 条快捷指令`);
+    if (chipsModal.inert) return;
+    const cleaned = draftChips.map((chip) => ({
+      id: chip.id || crypto.randomUUID(),
+      label: chip.label.trim(),
+      text: chip.text.trim(),
+    }));
+    const invalid = cleaned.findIndex((chip) => !chip.label || !chip.text);
+    if (invalid >= 0) {
+      const field = cleaned[invalid].label ? 'text' : 'label';
+      chipsModal.querySelector(`[data-idx="${invalid}"][data-chip-field="${field}"]`).focus();
+      showChipsStatus(`请补全第 ${invalid + 1} 条的名称和正文`, true);
+      return;
+    }
+    chipsModal.inert = true;
+    $('btn-save-chips').disabled = true;
+    showChipsStatus('正在保存…');
+    try {
+      const state = await api.updateSettings({ quickChips: cleaned });
+      if (JSON.stringify(state.settings.quickChips) !== JSON.stringify(cleaned)) {
+        throw new Error('写入结果与编辑内容不一致');
+      }
+      appState = state;
+      delete drafts.chips;
+      closeChips();
+      showToast(`已保存 ${cleaned.length} 条快捷指令`);
+    } catch (error) {
+      showChipsStatus('保存失败，已保留编辑内容，请重试。', true);
+    } finally {
+      chipsModal.inert = false;
+      $('btn-save-chips').disabled = false;
+    }
   });
   $('btn-reset-chips').addEventListener('click', async () => {
-    appState = await api.resetQuickChips();
-    draftChips = (appState.settings.quickChips || []).map((c) => ({ ...c }));
-    renderChipsEditor();
-    renderQuickChips();
-    showToast('已恢复默认快捷指令');
+    chipsModal.inert = true;
+    try {
+      draftChips = structuredClone(await api.defaultQuickChips());
+      saveChipDraft();
+      renderChipsEditor();
+    } catch {
+      showChipsStatus('读取默认指令失败，请重试。', true);
+    } finally {
+      chipsModal.inert = false;
+    }
   });
 
   $('btn-toggle-log').addEventListener('click', async () => {
@@ -1289,7 +1734,7 @@ function bindEvents() {
     const cutoffIso = new Date(raw).toISOString();
     appState = await api.updateSettings({
       operatingMode: 'drain',
-      schedulerEnabled: true,
+      ...(appState.settings.operatingMode === 'drain' ? {} : { schedulerEnabled: true }),
       drainMode: { cutoffAt: cutoffIso, afterAction: 'workday' },
     });
     populatePoolModeForms();
@@ -1321,11 +1766,12 @@ function bindEvents() {
   });
   $('settings-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    appState = await api.updateSettings({
+    const patch = {
       magpiePath: $('set-magpie-path').value.trim(),
       codexPath: $('set-codex-path').value.trim(),
       agyPath: $('set-agy-path').value.trim(),
       pollIntervalSeconds: Math.max(15, Number($('set-poll-interval').value) || 60),
+      desktopMaxAttempts: Number($('set-desktop-attempts').value),
       resetBufferSeconds: Math.max(5, Number($('set-reset-buffer').value) || 30),
       antigravityCooldownMinutes: Math.max(1, Number($('set-agy-cooldown').value) || 15),
       defaultCodexPermission: $('set-codex-perm').value,
@@ -1334,10 +1780,22 @@ function bindEvents() {
       ignoreFreeAccounts: $('set-ignore-free').checked,
       minimizeToTray: $('set-minimize-tray').checked,
       desktopNotifications: $('set-notifications').checked,
-    });
-    $('settings-modal').hidden = true;
-    renderAll();
-    showToast('设置已保存');
+    };
+    const modal = $('settings-modal');
+    if (modal.inert) return;
+    modal.inert = true;
+    $('settings-status').textContent = '正在保存…';
+    try {
+      appState = await api.updateSettings(patch);
+      delete drafts.resume;
+      modal.hidden = true;
+      renderAll();
+      showToast('设置已保存');
+    } catch {
+      $('settings-status').textContent = '保存失败，已保留编辑内容，请重试。';
+    } finally {
+      modal.inert = false;
+    }
   });
 
   // Live IPC listeners
@@ -1359,26 +1817,42 @@ function bindEvents() {
   setInterval(() => {
     if (!appState) return;
     const c = appState.quota?.codex;
-    if (c && !c.hasQuota && c.nextResetMs && !$('codex-countdown').hidden) {
+    const agy = appState.queues[selectedKey]?.agyQuota || appState.agyQuota;
+    if (activeClient === 'antigravity' && agy?.nextResetMs) {
+      $('countdown-clock').textContent = formatCountdown(agy.nextResetMs);
+    } else if (activeClient === 'codex' && c && !c.hasQuota && c.nextResetMs && !$('codex-countdown').hidden) {
       const bufSec = appState.modeStatus?.effectiveResetBufferSeconds || Number(appState.settings.resetBufferSeconds) || 30;
       $('countdown-clock').textContent = formatCountdown(c.nextResetMs + bufSec * 1000);
     }
     renderGuardrailStrip();
     const conv = getSelectedConversation();
     if (conv?.queue?.items?.some((i) => i.status === 'waiting_quota' && i.nextRetryAt)) {
-      if (!editingItemId) renderActiveConversation();
+      renderActiveConversation();
     }
   }, 1000);
 }
 
 async function init() {
   $('app-version').textContent = 'v' + api.version;
+  drafts = await api.getDrafts();
   bindEvents();
   appState = await api.getState();
   populatePoolModeForms();
   renderAll();
 
   const codexConvs = getMergedConversations('codex');
+  const pending = Object.entries(drafts).sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+  const all = [...codexConvs, ...getMergedConversations('antigravity')];
+  for (const [name] of pending) {
+    const match = all.find((conv) => name === `composer:${conv.key}` || name === `loop:${conv.key}` || name.startsWith(`item:${conv.key}:`));
+    if (match) {
+      activeClient = match.executor;
+      document.querySelectorAll('.client-tab').forEach((button) => button.classList.toggle('active', button.dataset.client === activeClient));
+      renderQuotaCard();
+      await selectConversation(match.key);
+      return;
+    }
+  }
   if (codexConvs.length > 0) {
     const pref = codexConvs.find((c) => c.queue?.items.some((item) => item.status === 'running')) ||
       codexConvs.find((c) => c.queue?.items.some((item) => item.status !== 'done')) ||

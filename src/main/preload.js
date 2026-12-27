@@ -6,6 +6,8 @@ contextBridge.exposeInMainWorld('quotaPilot', {
   getCodexProgress: (threadId, turnId) => ipcRenderer.invoke('codex:progress', threadId, turnId),
   getCodexConclusion: (threadId) => ipcRenderer.invoke('codex:conclusion', threadId),
   getState: () => ipcRenderer.invoke('app:getState'),
+  getDrafts: () => ipcRenderer.invoke('drafts:get'),
+  writeDraft: (name, draft) => ipcRenderer.sendSync('drafts:write', { name, draft }),
   refreshQuota: () => ipcRenderer.invoke('quota:refresh'),
   refreshConversations: () => ipcRenderer.invoke('conv:refresh'),
   toggleAccountPin: (pin, enabled) => ipcRenderer.invoke('quota:togglePin', { pin, enabled }),
@@ -18,7 +20,7 @@ contextBridge.exposeInMainWorld('quotaPilot', {
   updateQueueSettings: (key, patch, meta) => ipcRenderer.invoke('queue:update', { key, patch, meta }),
   stopQueueRun: (key) => ipcRenderer.invoke('queue:stopRun', key),
 
-  enqueuePrompt: (meta, text) => ipcRenderer.invoke('item:enqueue', { meta, text }),
+  enqueuePrompt: (meta, text, fromComposer) => ipcRenderer.invoke('item:enqueue', { meta, text, fromComposer }),
   updateItem: (key, itemId, patch) => ipcRenderer.invoke('item:update', { key, itemId, patch }),
   removeItem: (key, itemId) => ipcRenderer.invoke('item:remove', { key, itemId }),
   moveItem: (key, itemId, direction) => ipcRenderer.invoke('item:move', { key, itemId, direction }),
@@ -28,7 +30,7 @@ contextBridge.exposeInMainWorld('quotaPilot', {
   getLogs: (key) => ipcRenderer.invoke('queue:logs', key),
 
   updateSettings: (patch) => ipcRenderer.invoke('settings:update', patch),
-  resetQuickChips: () => ipcRenderer.invoke('chips:reset'),
+  defaultQuickChips: () => ipcRenderer.invoke('chips:defaults'),
   pickDirectory: () => ipcRenderer.invoke('dialog:pickDirectory'),
   pickFile: (title) => ipcRenderer.invoke('dialog:pickFile', title),
   openPath: (targetPath) => ipcRenderer.invoke('shell:openPath', targetPath),

@@ -104,11 +104,7 @@ function updateTray(payload) {
     { type: 'separator' },
     {
       label: summary.schedulerEnabled ? '暂停自动排队发送' : '开启自动排队发送',
-      click: async () => {
-        store.updateSettings({ schedulerEnabled: !summary.schedulerEnabled });
-        scheduler.emitState();
-        if (!summary.schedulerEnabled) await scheduler.tick();
-      },
+      click: () => scheduler.setEnabled(!summary.schedulerEnabled),
     },
     {
       label: '立即停止全部运行中的指令',
@@ -174,8 +170,33 @@ function createWindow() {
   });
 }
 
+function scheduleAfterSave(refreshSettings = false) {
+  setImmediate(async () => {
+    try {
+      if (refreshSettings) {
+        await scheduler.refreshQuota(true);
+        await scheduler.pinger.checkAndPing({ manual: false });
+      }
+      await scheduler.tick();
+    } catch (error) {
+      console.error('[Scheduler] 保存后刷新失败', error);
+      mainWindow?.webContents.send('app:notice', { message: '已保存，调度刷新失败，请检查日志。' });
+    }
+  });
+}
+
 function registerIpc() {
   ipcMain.handle('app:getState', () => scheduler.getSnapshotPayload());
+  ipcMain.handle('drafts:get', () => store.getDrafts());
+  // A completed input event must survive even an immediate renderer/app exit.
+  ipcMain.on('drafts:write', (event, { name, draft }) => {
+    try {
+      store.writeDraft(name, draft);
+      event.returnValue = true;
+    } catch {
+      event.returnValue = false;
+    }
+  });
 
   ipcMain.handle('quota:refresh', async () => {
     await scheduler.refreshQuota(true);
@@ -220,9 +241,7 @@ function registerIpc() {
   });
 
   ipcMain.handle('scheduler:toggle', async (_, enabled) => {
-    store.updateSettings({ schedulerEnabled: Boolean(enabled) });
-    scheduler.emitState();
-    if (enabled) await scheduler.tick();
+    await scheduler.setEnabled(Boolean(enabled));
     return scheduler.getSnapshotPayload();
   });
 
@@ -243,21 +262,21 @@ function registerIpc() {
   });
 
   ipcMain.handle('conv:deleteVirtual', (_, key) => {
-    scheduler.cancelQueueRun(key, 'queued', { pauseQueue: false });
+    if (store.getQueue(key)?.items.some((item) => item.status === 'running')) return false;
     const ok = store.deleteVirtualQueue(key);
     scheduler.emitState();
     return ok;
   });
 
-  ipcMain.handle('queue:update', async (_, { key, patch, meta }) => {
+  ipcMain.handle('queue:update', (_, { key, patch, meta }) => {
     if (meta) store.ensureQueue(meta);
     if (patch.paused === false && store.getQueue(key)?.items.some((item) => item.stopState)) {
       return scheduler.getSnapshotPayload();
     }
-    const updated = store.updateQueue(key, patch);
+    const updated = store.updateQueue(key, patch, 'continuePrompt' in patch ? `loop:${key}` : null);
     if (patch.paused === true) scheduler.cancelQueueRun(key);
     scheduler.emitState();
-    if (updated && !updated.paused) await scheduler.tick();
+    if (updated && !updated.paused) scheduleAfterSave();
     return scheduler.getSnapshotPayload();
   });
 
@@ -267,18 +286,28 @@ function registerIpc() {
     return ok;
   });
 
-  ipcMain.handle('item:enqueue', async (_, { meta, text }) => {
-    const { queue, item } = store.enqueuePrompt(meta, text);
+  ipcMain.handle('item:enqueue', (_, { meta, text, fromComposer }) => {
+    if (!text?.trim()) throw new Error('指令不能为空');
+    const { queue, item } = store.enqueuePrompt(meta, text, {}, fromComposer);
     scheduler.log(queue.key, 'info', `新增排队指令 #${queue.items.length}: ${text.slice(0, 80)}`);
     scheduler.emitState();
-    await scheduler.tick();
+    scheduleAfterSave();
     return { queue, item, state: scheduler.getSnapshotPayload() };
   });
 
   ipcMain.handle('item:update', (_, { key, itemId, patch }) => {
-    store.updateItem(key, itemId, patch);
+    const item = store.getQueue(key)?.items.find((entry) => entry.id === itemId);
+    if (!item || item.status === 'running' || item.status === 'done' || item.stopState) {
+      return { ok: false, error: '任务已开始、已完成或已移除，请复制草稿后检查队列。' };
+    }
+    const text = patch.text?.trim();
+    if (!text) return { ok: false, error: '指令不能为空' };
+    const changes = item.text === text ? {} : {
+      text, wasInterrupted: false, lastProgress: '', progressAt: null, progressTurnId: null, desktopRetries: 0,
+    };
+    store.updateItem(key, itemId, changes, `item:${key}:${itemId}`);
     scheduler.emitState();
-    return scheduler.getSnapshotPayload();
+    return { ok: true, state: scheduler.getSnapshotPayload() };
   });
 
   ipcMain.handle('item:remove', (_, { key, itemId }) => {
@@ -286,7 +315,7 @@ function registerIpc() {
     if (q) {
       const target = q.items.find((i) => i.id === itemId);
       if (target && target.status === 'running') {
-        scheduler.cancelQueueRun(key, 'queued', { pauseQueue: false });
+        return scheduler.getSnapshotPayload();
       }
     }
     store.removeItem(key, itemId);
@@ -301,8 +330,12 @@ function registerIpc() {
   });
 
   ipcMain.handle('item:retry', async (_, { key, itemId }) => {
+    const target = store.getQueue(key)?.items.find((entry) => entry.id === itemId);
+    if (target?.status !== 'failed' || store.hasItemDraft(key, itemId)) return scheduler.getSnapshotPayload();
     store.updateItem(key, itemId, {
       status: 'queued',
+      desktopRetries: 0,
+      needsConfirmation: false,
       nextRetryAt: null,
       lastError: null,
     });
@@ -311,8 +344,8 @@ function registerIpc() {
     return scheduler.getSnapshotPayload();
   });
 
-  ipcMain.handle('item:runNow', (_, { key, itemId }) => {
-    const res = scheduler.runItemNow(key, itemId);
+  ipcMain.handle('item:runNow', async (_, { key, itemId }) => {
+    const res = await scheduler.runItemNow(key, itemId);
     return { ...res, state: scheduler.getSnapshotPayload() };
   });
 
@@ -324,20 +357,20 @@ function registerIpc() {
 
   ipcMain.handle('queue:logs', (_, key) => store.readLogs(key, 300));
 
-  ipcMain.handle('chips:reset', () => {
-    store.updateSettings({ quickChips: defaultQuickChips() });
-    scheduler.emitState();
-    return scheduler.getSnapshotPayload();
-  });
+  ipcMain.handle('chips:defaults', () => defaultQuickChips());
 
-  ipcMain.handle('settings:update', async (_, patch) => {
+  ipcMain.handle('settings:update', (_, patch) => {
+    if (patch.quickChips?.some((chip) => !chip.label?.trim() || !chip.text?.trim())) {
+      throw new Error('请填写快捷指令名称和正文');
+    }
     store.updateSettings(patch);
-    scheduler.refreshBinaries();
-    scheduler.scheduleLoop();
-    scheduler.enforceModeGuardrailsNow();
-    await scheduler.refreshQuota(true);
-    await scheduler.pinger.checkAndPing({ manual: false });
-    await scheduler.tick();
+    if (Object.keys(patch).some((key) => key !== 'quickChips')) {
+      scheduler.refreshBinaries();
+      scheduler.scheduleLoop();
+      scheduler.enforceModeGuardrailsNow();
+      scheduleAfterSave(true);
+    }
+    scheduler.emitState();
     return scheduler.getSnapshotPayload();
   });
 

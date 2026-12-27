@@ -26,6 +26,11 @@ public static class QuotaPilotWindow {
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern IntPtr SetActiveWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, ref uint processId);
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
   [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
 }
 '@
@@ -76,13 +81,51 @@ function Get-StopButtons($document) {
     Where-Object { ([string]$_.Current.Name).Trim() -match $stopLabel -and $_.Current.IsEnabled -and -not $_.Current.IsOffscreen }
 }
 
+function Activate-CodexWindow($window, $processId) {
+  if ([QuotaPilotWindow]::IsIconic($window)) { [QuotaPilotWindow]::ShowWindow($window, 9) | Out-Null }
+  if ([QuotaPilotWindow]::GetForegroundWindow() -eq $window) { return $true }
+
+  [QuotaPilotWindow]::SetForegroundWindow($window) | Out-Null
+  if ([QuotaPilotWindow]::GetForegroundWindow() -eq $window) { return $true }
+  try { $script:windowShell.AppActivate($processId) | Out-Null } catch {}
+
+  $currentThread = [QuotaPilotWindow]::GetCurrentThreadId()
+  $foreground = [QuotaPilotWindow]::GetForegroundWindow()
+  if ($foreground -eq $window) { return $true }
+  [uint32]$foregroundPid = 0
+  [uint32]$targetPid = 0
+  $foregroundThread = if ($foreground -ne [IntPtr]::Zero) {
+    [QuotaPilotWindow]::GetWindowThreadProcessId($foreground, [ref]$foregroundPid)
+  } else { 0 }
+  $targetThread = [QuotaPilotWindow]::GetWindowThreadProcessId($window, [ref]$targetPid)
+  $attachedThreads = @()
+  try {
+    foreach ($thread in @($foregroundThread, $targetThread)) {
+      if ($thread -and $thread -ne $currentThread -and $attachedThreads -notcontains $thread) {
+        if ([QuotaPilotWindow]::AttachThreadInput($currentThread, $thread, $true)) {
+          $attachedThreads += $thread
+        }
+      }
+    }
+    [QuotaPilotWindow]::BringWindowToTop($window) | Out-Null
+    [QuotaPilotWindow]::SetActiveWindow($window) | Out-Null
+    [QuotaPilotWindow]::SetForegroundWindow($window) | Out-Null
+  } finally {
+    foreach ($thread in $attachedThreads) {
+      [QuotaPilotWindow]::AttachThreadInput($currentThread, $thread, $false) | Out-Null
+    }
+  }
+  return [QuotaPilotWindow]::GetForegroundWindow() -eq $window
+}
+
 $process = Get-Process -Name ChatGPT,Codex -ErrorAction SilentlyContinue |
   Where-Object { $_.MainWindowHandle -ne 0 -and $_.Path -match 'OpenAI\.Codex_' } |
   Select-Object -First 1
 if (-not $process) { exit 10 }
 $hwnd = [IntPtr]$process.MainWindowHandle
-if ([QuotaPilotWindow]::IsIconic($hwnd)) { [QuotaPilotWindow]::ShowWindow($hwnd, 9) | Out-Null }
-[QuotaPilotWindow]::SetForegroundWindow($hwnd) | Out-Null
+$script:windowShell = $null
+try { $script:windowShell = New-Object -ComObject WScript.Shell } catch {}
+[void](Activate-CodexWindow $hwnd $process.Id)
 $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
 $deadline = [DateTime]::UtcNow.AddSeconds(7)
 $failure = 11
@@ -100,7 +143,7 @@ do {
       }
       if ($edits.Count -gt 1) { exit 18 }
       if ($env:QUOTAPILOT_ACTION -ne 'stop' -and $edits.Count -eq 0) { $failure = 17 }
-      elseif ([QuotaPilotWindow]::GetForegroundWindow() -ne $hwnd) { $failure = 16 }
+      elseif (-not (Activate-CodexWindow $hwnd $process.Id)) { $failure = 16 }
       elseif (Test-Target) { $failure = 0; break }
     }
   } catch [System.Windows.Automation.ElementNotAvailableException] {
@@ -306,11 +349,13 @@ async function sendPromptToCodexDesktop(threadId, title, promptText, confirmActi
     13: '原对话有未发送的草稿，请处理后重试。',
     14: '输入焦点已改变，请核对原对话。',
     15: '粘贴内容与排队指令不符，请检查原对话输入框。',
-    16: 'Codex 原对话未保持在前台，请切回原对话。',
+    16: 'Codex 原对话未保持在前台。',
     17: '原对话输入框尚未就绪，请检查 Codex 窗口。',
     18: '检测到多个可用输入框，请在 Codex 中只保留目标输入框。',
   };
   const error = new Error(messages[result.code] || '桌面端发送结果待确认，请核对原对话后再试。');
+  // Only transient window conditions can keep polling after the fast attempts.
+  error.desktopNotReady = [10, 12, 16, 17].includes(result.code);
   // Code 16 occurs after focus checks but always before clipboard access.
   if (result.code === 16) error.retryBeforePaste = true;
   if (result.code === 13) error.retryBeforePaste = false;
@@ -427,6 +472,7 @@ function createCodexDesktopTask({ threadId, title, promptText, onLog, onAccepted
       mode: 'result',
       result: {
         ok: false, sessionId: threadId, lastError: error.message,
+        desktopNotReady: error.desktopNotReady,
         retryBeforePaste: error.retryBeforePaste ?? !pasteAuthorized,
         needsConfirmation: pasteAuthorized && !error.retryBeforePaste,
       },

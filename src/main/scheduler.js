@@ -702,13 +702,16 @@ class Scheduler extends EventEmitter {
       const retries = latestItem.desktopRetries || 0;
       const maxAttempts = Math.min(3, Math.max(1, Number(this.store.getSettings().desktopMaxAttempts) || 3));
       const canRetryDesktop = res.retryBeforePaste && !res.needsConfirmation && !res.accepted &&
-        !latestItem.turnAccepted && !runRecord.stopStatus;
-      if (canRetryDesktop && retries + 1 < maxAttempts) {
-        const message = `${res.lastError} 第 ${retries + 1}/${maxAttempts} 次未发送，15 秒后重试。`;
+        !latestItem.turnAccepted && !runRecord.stopStatus && !res.cancelled && !res.aborted;
+      const reachedLimit = retries + 1 >= maxAttempts;
+      if (canRetryDesktop && (!reachedLimit || res.desktopNotReady)) {
+        const message = reachedLimit
+          ? `${res.lastError} 已尝试 ${retries + 1} 次，确认尚未发送。60 秒后自动复查原窗口。`
+          : `${res.lastError} 第 ${retries + 1}/${maxAttempts} 次未发送，15 秒后重试。`;
         this.store.updateItem(queue.key, item.id, {
           status: 'waiting_desktop',
           desktopRetries: retries + 1,
-          nextRetryAt: new Date(Date.now() + 15000).toISOString(),
+          nextRetryAt: new Date(Date.now() + (reachedLimit ? 60000 : 15000)).toISOString(),
           lastError: message,
         });
         this.log(queue.key, 'warn', message);

@@ -43,7 +43,7 @@ async function inspectCodexRolloutStatus(rolloutPath) {
       statusCache.set(file, entry);
     }
     return {
-      externalBusy: entry.type === 'task_started' && Date.now() - stat.mtimeMs < 10 * 60 * 1000,
+      externalBusy: entry.type === 'task_started',
       needsContinue: entry.needsContinue,
       lastTurnAt: new Date(stat.mtimeMs).toISOString(),
       turnId: entry.turnId,
@@ -220,6 +220,35 @@ async function querySqliteReadOnly(dbPath, sql, params = []) {
   }
 }
 
+// Only a single plain pasted paragraph can be reused on an explicit retry.
+// Unknown draft formats, extra context, edits and attachments fail closed.
+async function matchesCodexPaste(threadId, promptText) {
+  if (!threadId || !promptText?.trim() || /[\r\n]/.test(promptText)) return false;
+  const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+  try {
+    const rows = await querySqliteReadOnly(
+      path.join(codexHome, '.codex-global-state.sqlite'),
+      "SELECT json_extract(value, ?) AS draft FROM settings WHERE key = 'composer-prompt-drafts-v2'",
+      ['$."local:' + threadId + '"']
+    );
+    const matches = rows.filter((row) => row.draft);
+    if (matches.length !== 1) return false;
+    const draft = JSON.parse(matches[0].draft);
+    if (Object.keys(draft).some((key) => !['prompt', 'pullRequestChecks'].includes(key)) ||
+        !Array.isArray(draft.pullRequestChecks) || draft.pullRequestChecks.length) return false;
+    const prompt = draft.prompt;
+    if (Object.keys(prompt).some((key) => !['document', 'plainTextMode'].includes(key))) return false;
+    const doc = prompt.document;
+    const paragraph = doc.content?.[0];
+    const part = paragraph?.content?.[0];
+    return doc.type === 'doc' && doc.content.length === 1 && paragraph?.type === 'paragraph' &&
+      paragraph.content?.length === 1 && part?.type === 'text' && part.text === promptText &&
+      part.marks?.length === 1 && part.marks[0].type === 'literalPaste';
+  } catch {
+    return false;
+  }
+}
+
 async function findCodexConversation(threadId) {
   const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
   const dbPath = path.join(codexHome, 'state_5.sqlite');
@@ -345,6 +374,7 @@ async function isConversationExternallyBusy(executor, threadId, rolloutPath) {
 
 module.exports = {
   findCodexConversation,
+  matchesCodexPaste,
   listCodexConversations,
   listAntigravityConversations,
   inspectCodexRolloutStatus,

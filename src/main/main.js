@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const { Store, defaultQuickChips } = require('./store');
 const { Scheduler } = require('./scheduler');
-const { findCodexConversation } = require('./conversations');
+const { findCodexConversation, matchesCodexPaste } = require('./conversations');
 const { latestConclusion, latestProgress } = require('./codex-rollout');
 const { openCodexThread } = require('./codex-desktop');
 
@@ -269,11 +269,20 @@ function registerIpc() {
   });
 
   ipcMain.handle('queue:update', (_, { key, patch, meta }) => {
+    // A stop must reach the executor even if updating queue metadata fails.
+    if (patch.paused === true && Object.keys(patch).length === 1 && store.getQueue(key)) {
+      scheduler.cancelQueueRun(key);
+      return scheduler.getSnapshotPayload();
+    }
     if (meta) store.ensureQueue(meta);
     if (patch.paused === false && store.getQueue(key)?.items.some((item) => item.stopState)) {
       return scheduler.getSnapshotPayload();
     }
+    const previousWeight = 'weight' in patch ? store.getQueue(key)?.weight : undefined;
     const updated = store.updateQueue(key, patch, 'continuePrompt' in patch ? `loop:${key}` : null);
+    if (updated && previousWeight !== undefined && previousWeight !== updated.weight) {
+      scheduler.log(key, 'info', `对话权重 · ${previousWeight || '默认'} → ${updated.weight || '默认'}`);
+    }
     if (patch.paused === true) scheduler.cancelQueueRun(key);
     scheduler.emitState();
     if (updated && !updated.paused) scheduleAfterSave();
@@ -289,7 +298,7 @@ function registerIpc() {
   ipcMain.handle('item:enqueue', (_, { meta, text, fromComposer }) => {
     if (!text?.trim()) throw new Error('指令不能为空');
     const { queue, item } = store.enqueuePrompt(meta, text, {}, fromComposer);
-    scheduler.log(queue.key, 'info', `新增排队指令 #${queue.items.length}: ${text.slice(0, 80)}`);
+    scheduler.log(queue.key, 'info', `新增队列指令 #${queue.items.length}: ${text.slice(0, 80)}`);
     scheduler.emitState();
     scheduleAfterSave();
     return { queue, item, state: scheduler.getSnapshotPayload() };
@@ -307,6 +316,7 @@ function registerIpc() {
     };
     store.updateItem(key, itemId, changes, `item:${key}:${itemId}`);
     scheduler.emitState();
+    scheduleAfterSave();
     return { ok: true, state: scheduler.getSnapshotPayload() };
   });
 
@@ -318,20 +328,55 @@ function registerIpc() {
         return scheduler.getSnapshotPayload();
       }
     }
-    store.removeItem(key, itemId);
+    if (store.removeItem(key, itemId)) scheduleAfterSave();
     scheduler.emitState();
     return scheduler.getSnapshotPayload();
   });
 
   ipcMain.handle('item:move', (_, { key, itemId, direction }) => {
-    store.moveItem(key, itemId, direction);
+    if (store.moveItem(key, itemId, direction)) scheduleAfterSave();
     scheduler.emitState();
     return scheduler.getSnapshotPayload();
   });
 
   ipcMain.handle('item:retry', async (_, { key, itemId }) => {
-    const target = store.getQueue(key)?.items.find((entry) => entry.id === itemId);
+    const queue = store.getQueue(key);
+    const target = queue?.items.find((entry) => entry.id === itemId);
     if (target?.status !== 'failed' || store.hasItemDraft(key, itemId)) return scheduler.getSnapshotPayload();
+    const promptText = scheduler.getPromptText(queue, target);
+    let confirmedDraft = null;
+    if (queue.executor === 'codex' && target.transport === 'desktop' && !target.turnAccepted &&
+        !queue.model && !queue.reasoningEffort && !queue.permissionMode &&
+        !queue.paused && store.getSettings().schedulerEnabled &&
+        queue.items.find((entry) => entry.status !== 'done') === target &&
+        await matchesCodexPaste(queue.threadId, promptText)) {
+      const conversation = await findCodexConversation(queue.threadId).catch(() => null);
+      if (!conversation?.turnId || !['task_complete', 'turn_aborted'].includes(conversation.turnType) ||
+          !(Date.parse(conversation.lastTurnAt) < Date.parse(target.lastAttemptAt || queue.updatedAt))) {
+        scheduler.log(key, 'warn', '无法确认粘贴后原对话是否新增了回合，保留草稿。');
+        mainWindow.webContents.send('app:notice', { message: '请核对原对话中的最新回合和草稿。' });
+        return scheduler.getSnapshotPayload();
+      }
+      confirmedDraft = {
+        key, itemId, attempt: target.attemptCount, promptText,
+        threadId: queue.threadId, turnId: conversation.turnId, rolloutPath: conversation.rolloutPath,
+      };
+    }
+    if (confirmedDraft || target.needsConfirmation) {
+      const result = await dialog.showMessageBox(mainWindow, {
+        type: 'question', buttons: ['取消', '确认发送'], defaultId: 0, cancelId: 0,
+        message: confirmedDraft ? '确认原对话还没收到这条指令？' : '已核对原对话，确认需要重新发送这条指令？',
+        detail: confirmedDraft ? queue.title + ' 的输入框中已有相同的粘贴内容，将直接发送一次。\n\n' + promptText : '',
+      });
+      if (result.response !== 1) return scheduler.getSnapshotPayload();
+    }
+    const current = store.getQueue(key);
+    const item = current?.items.find((entry) => entry.id === itemId);
+    if (item?.status !== 'failed' || item.attemptCount !== target.attemptCount ||
+        item.text !== target.text || current.threadId !== queue.threadId || store.hasItemDraft(key, itemId) ||
+        scheduler.getPromptText(current, item) !== promptText || current.paused !== queue.paused ||
+        current.model !== queue.model || current.reasoningEffort !== queue.reasoningEffort ||
+        current.permissionMode !== queue.permissionMode) return scheduler.getSnapshotPayload();
     store.updateItem(key, itemId, {
       status: 'queued',
       desktopRetries: 0,
@@ -340,7 +385,7 @@ function registerIpc() {
       lastError: null,
     });
     scheduler.emitState();
-    await scheduler.tick();
+    await scheduler.tick(confirmedDraft);
     return scheduler.getSnapshotPayload();
   });
 

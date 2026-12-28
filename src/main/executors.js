@@ -464,19 +464,24 @@ function executeTask(options) {
       task.executor === 'codex' &&
       useResumeSession &&
       Boolean(task.sessionId);
-    const canUseDesktop = canUseResumeThread && !task.desktopOverride;
+    const canUseDesktop = canUseResumeThread && (!task.desktopOverride || options.reconnect);
 
     if (canUseDesktop) {
       const desktopHandle = createCodexDesktopTask({
         threadId: task.sessionId,
         title: task.title,
         promptText,
+        confirmedDraft: options.confirmedDraft,
+        reconnect: options.reconnect,
+        magpiePath: options.settings?.magpiePath,
+        onPending: options.onPending,
         onLog,
         onAccepted,
         onTransport,
         onProgress: options.onProgress,
         onStopUnconfirmed: options.onStopUnconfirmed,
         canSubmit: options.canSubmit,
+        onWindowReleased: options.onWindowReleased,
       });
       currentHandle = desktopHandle;
       if (cancelled) desktopHandle.cancel();

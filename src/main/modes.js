@@ -1,6 +1,16 @@
 const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
 const SAFETY_MARGIN_MS = 3 * 60 * 1000; // 3-minute safety buffer before workStart
 
+function weeklyReservePercent(settings) {
+  if (settings.operatingMode === 'drain') return 0;
+  const config = settings.operatingMode === 'custom' ? settings.guardrails : settings.workdayMode;
+  return Math.max(0, Math.min(95, Number(config?.weeklyReservePercent) || 0));
+}
+
+function isWeeklyWindow(name) {
+  return /week|(?:^|\D)7\s*(?:d|天)|周/i.test(name);
+}
+
 function fiveHourWindow(account) {
   return account.windows?.find((window) => !window.aside && /^5\s*(?:h|hours?|小时)$/i.test(String(window.name).trim()));
 }
@@ -116,7 +126,7 @@ function evaluateOperatingMode(settings, quotaSnapshot, nowMs = Date.now(), agyQ
     const workStartMin = parseTimeHM(wd.workStart, 10 * 60);
     const offWorkMin = parseTimeHM(wd.offWork, 18 * 60);
     const forceKill = wd.forceKillOnProtect !== false;
-    const weeklyReserve = Math.max(0, Math.min(90, Number(wd.weeklyReservePercent) || 0));
+    const weeklyReserve = weeklyReservePercent(settings);
 
     const todayDow = now.getDay();
     const curMin = now.getHours() * 60 + now.getMinutes();
@@ -253,7 +263,7 @@ function evaluateOperatingMode(settings, quotaSnapshot, nowMs = Date.now(), agyQ
   // ==========================================================
   const { evaluateGuardrails } = require('./guardrails');
   const gs = evaluateGuardrails(settings.guardrails, nowMs);
-  const reserve = Math.max(0, Math.min(90, Number(settings.guardrails?.weeklyReservePercent) || 0));
+  const reserve = weeklyReservePercent(settings);
 
   let bannerTone = 'neutral';
   let bannerText = '自由模式 · 未设置时间截止护栏';
@@ -285,6 +295,8 @@ function evaluateOperatingMode(settings, quotaSnapshot, nowMs = Date.now(), agyQ
 }
 
 module.exports = {
+  weeklyReservePercent,
+  isWeeklyWindow,
   fiveHourWindow,
   findNextWorkStart,
   evaluateOperatingMode,

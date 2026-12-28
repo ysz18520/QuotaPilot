@@ -3,6 +3,10 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 
+function isWriteError(error) {
+  return ['EPERM', 'EBUSY', 'EACCES', 'ENOSPC', 'EROFS', 'EIO', 'ENOENT', 'EMFILE', 'ENFILE'].includes(error?.code);
+}
+
 function detectDefaultPaths() {
   const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
   const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
@@ -181,6 +185,7 @@ function normalizeQueue(q) {
     rolloutPath: q.rolloutPath || '',
     legacyThreadId: q.legacyThreadId || null,
     paused: Boolean(q.paused),
+    weight: Math.min(9, Math.max(0, Math.trunc(Number(q.weight) || 0))),
     continuousMode: Boolean(q.continuousMode),
     continuePrompt: (q.continuePrompt || '').trim(),
     maxAutoRounds: Math.min(200, Math.max(0, Math.floor(Number(q.maxAutoRounds) || 0))),
@@ -196,16 +201,23 @@ function normalizeQueue(q) {
 }
 
 class Store {
-  constructor(dataDir) {
+  constructor(dataDir, initialSettings = {}) {
     this.dataDir = dataDir;
     this.logsDir = path.join(dataDir, 'logs');
     this.stateFile = path.join(dataDir, 'state.json');
+    this.stateRecoveryFile = path.join(dataDir, 'state-recovery.json');
     this.draftRecoveryFile = path.join(dataDir, 'draft-recovery.json');
+    this.pendingWrite = false;
     fs.mkdirSync(this.logsDir, { recursive: true });
 
+    const settings = defaultSettings();
     this.state = {
       version: 3,
-      settings: defaultSettings(),
+      settings: {
+        ...settings,
+        ...initialSettings,
+        workdayMode: { ...settings.workdayMode, ...initialSettings.workdayMode },
+      },
       workdayPings: null,
       queues: {}, // key -> ConversationQueue
       drafts: {},
@@ -215,18 +227,24 @@ class Store {
   }
 
   load() {
-    if (!fs.existsSync(this.stateFile)) {
+    const hasPrimary = fs.existsSync(this.stateFile);
+    this.stateRecoveryPending = fs.existsSync(this.stateRecoveryFile);
+    if (!hasPrimary && !this.stateRecoveryPending) {
       this.save();
       return;
     }
-    const raw = fs.readFileSync(this.stateFile, 'utf8');
-    let parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch (err) {
-      fs.copyFileSync(this.stateFile, `${this.stateFile}.bak-${Date.now()}`);
-      throw err;
+    function readState(file) {
+      const raw = fs.readFileSync(file, 'utf8');
+      try {
+        return JSON.parse(raw);
+      } catch (err) {
+        fs.copyFileSync(file, `${file}.bak-${Date.now()}`);
+        throw err;
+      }
     }
+    const primary = hasPrimary ? readState(this.stateFile) : null;
+    const recovery = this.stateRecoveryPending ? readState(this.stateRecoveryFile) : null;
+    const parsed = !primary || recovery?.revision > (primary.revision || 0) ? recovery : primary;
     const mergedSettings = {
       ...defaultSettings(),
       ...(parsed.settings || {}),
@@ -280,10 +298,27 @@ class Store {
       }
     }
 
-    // A desktop turn may still be executing after the scheduler exits.
+    // A pending desktop turn can resume observation only, never submission.
+    const runningByThread = new Map();
+    for (const queue of Object.values(queues)) {
+      if (queue.executor !== 'codex' || !queue.threadId) continue;
+      const count = queue.items.filter((item) => item.status === 'running').length;
+      runningByThread.set(queue.threadId, (runningByThread.get(queue.threadId) || 0) + count);
+    }
     for (const q of Object.values(queues)) {
       for (const item of q.items) {
+        if (item.waitingForExecutor && item.status === 'waiting_idle') {
+          item.status = 'queued';
+          item.nextRetryAt = null;
+          item.lastError = null;
+          mutated = true;
+        }
+        delete item.waitingForExecutor;
         if (item.status === 'running') {
+          if (runningByThread.get(q.threadId) === 1 && mergedSettings.schedulerEnabled && !q.paused &&
+              q.executor === 'codex' && q.threadId && q.rolloutPath && item.transport === 'desktop' &&
+              (item.turnAccepted ? item.turnId : item.pendingTurnId) && !item.stopState && !item.needsConfirmation &&
+              q.items.find((entry) => entry.status !== 'done') === item) continue;
           item.status = 'queued';
           item.stopState = null;
           q.paused = true;
@@ -309,15 +344,39 @@ class Store {
       if (recovery.revision === this.state.revision) this.state.drafts = recovery.drafts;
       this.recoveryPending = true;
     }
-    if (mutated) this.save();
+    if (mutated || this.stateRecoveryPending) this.save();
   }
 
   save(next = this.state) {
     next = { ...next, revision: (this.state.revision || 0) + 1 };
     const tmp = `${this.stateFile}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
-    fs.renameSync(tmp, this.stateFile);
+    // On Windows a reader can temporarily prevent replacement of state.json.
+    // Commit the entire revision so that a receipt, queue and draft stay together.
+    let primarySaved = false;
+    try {
+      fs.renameSync(tmp, this.stateFile);
+      primarySaved = true;
+    } catch (error) {
+      if (!['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
+      fs.renameSync(tmp, this.stateRecoveryFile);
+      if (!this.stateRecoveryPending) this.appendLog('global', 'warn', '状态文件被占用，已将队列和草稿写入恢复文件。');
+      this.stateRecoveryPending = true;
+    }
     this.state = next;
+    if (this.pendingWrite) {
+      this.pendingWrite = false;
+      this.appendLog('global', 'info', '运行回执和停止状态已保存，恢复检查队列。');
+    }
+    if (primarySaved && this.stateRecoveryPending) {
+      try {
+        fs.unlinkSync(this.stateRecoveryFile);
+        this.stateRecoveryPending = false;
+        this.appendLog('global', 'info', '队列和草稿已恢复写入主状态文件。');
+      } catch {
+        // The primary now has a higher revision than the leftover copy.
+      }
+    }
     if (this.recoveryPending) {
       try {
         fs.unlinkSync(this.draftRecoveryFile);
@@ -341,13 +400,33 @@ class Store {
   }
 
   // Commit an edit and remove its draft in the same atomic file replacement.
-  commit(changes, clearDraft) {
+  commit(changes, clearDraft, { deferOnError = false } = {}) {
     const next = { ...this.state, ...changes };
     if (clearDraft) {
       next.drafts = { ...next.drafts };
       delete next.drafts[clearDraft];
     }
-    this.save(next);
+    try {
+      this.save(next);
+    } catch (error) {
+      // A provider event or stop cannot be rolled back. Keep it in memory
+      // and block further submissions. Interactive edits still fail atomically.
+      if (!deferOnError || !isWriteError(error)) throw error;
+      this.state = next;
+      if (!this.pendingWrite) this.appendLog('global', 'error', '运行状态暂存于内存，暂停新发送并重试写入。');
+      this.pendingWrite = true;
+    }
+  }
+
+  flushPending() {
+    if (!this.pendingWrite) return true;
+    try {
+      this.save();
+      return true;
+    } catch (error) {
+      if (!isWriteError(error)) throw error;
+      return false;
+    }
   }
 
   writeDraft(name, draft) {
@@ -373,7 +452,7 @@ class Store {
 
   saveWorkdayPings(dayState) {
     if (JSON.stringify(this.state.workdayPings) === JSON.stringify(dayState)) return;
-    this.commit({ workdayPings: structuredClone(dayState) });
+    this.commit({ workdayPings: structuredClone(dayState) }, null, { deferOnError: true });
   }
 
   getSettings() {
@@ -385,7 +464,7 @@ class Store {
     };
   }
 
-  updateSettings(patch) {
+  updateSettings(patch, options) {
     const previous = this.state.settings;
     const nextWorkday = patch.workdayMode
       ? { ...defaultWorkdayMode(), ...(this.state.settings.workdayMode || {}), ...patch.workdayMode }
@@ -406,7 +485,7 @@ class Store {
     const drafts = { ...this.state.drafts };
     if ('quickChips' in patch) delete drafts.chips;
     if ('resumePrompt' in patch) delete drafts.resume;
-    this.commit({ settings, drafts });
+    this.commit({ settings, drafts }, null, options);
     const before = previous.operatingMode === 'drain' ? previous.drainMode.cutoffAt : null;
     const after = settings.operatingMode === 'drain' ? settings.drainMode.cutoffAt : null;
     if (before !== after) {
@@ -449,6 +528,7 @@ class Store {
       title: meta.title || '新对话',
       workDir: meta.workDir || os.homedir(),
       rolloutPath: meta.rolloutPath || '',
+      weight: meta.weight,
       model: (meta.model || '').trim(),
       reasoningEffort: (meta.reasoningEffort || '').trim(),
       nativeModel: (meta.nativeModel || '').trim(),
@@ -478,7 +558,7 @@ class Store {
     });
   }
 
-  updateQueue(key, patch, clearDraft) {
+  updateQueue(key, patch, clearDraft, options) {
     const q = this.state.queues[key];
     if (!q) return null;
     const updated = normalizeQueue({
@@ -487,7 +567,7 @@ class Store {
       key,
       updatedAt: new Date().toISOString(),
     });
-    this.commit({ queues: { ...this.state.queues, [key]: updated } }, clearDraft);
+    this.commit({ queues: { ...this.state.queues, [key]: updated } }, clearDraft, options);
     return normalizeQueue(updated);
   }
 
@@ -511,7 +591,8 @@ class Store {
 
   enqueuePrompt(meta, text, extra = {}, fromComposer = false) {
     const q = this.queueFromMeta(meta);
-    const item = makeQueueItem(text, extra);
+    // Distinguish heads created within the same millisecond, including loop rounds.
+    const item = makeQueueItem(text, { ...extra, enqueueOrder: (this.state.revision || 0) + 1 });
     q.items.push(item);
     const inputHistory = this.getInputHistory();
     if (!extra.isAutoLoop && item.text && inputHistory.at(-1) !== item.text) inputHistory.push(item.text);
@@ -522,14 +603,14 @@ class Store {
     return { queue: normalizeQueue(q), item: { ...item } };
   }
 
-  updateItem(key, itemId, patch, clearDraft) {
+  updateItem(key, itemId, patch, clearDraft, options) {
     const q = this.state.queues[key];
     if (!q) return null;
     const idx = q.items.findIndex((i) => i.id === itemId);
     if (idx === -1) return null;
     const items = [...q.items];
     items[idx] = { ...items[idx], ...patch };
-    this.updateQueue(key, { items }, clearDraft);
+    this.updateQueue(key, { items }, clearDraft, options);
     return { ...items[idx] };
   }
 
@@ -538,7 +619,9 @@ class Store {
     if (!q) return false;
     const items = q.items.filter((i) => i.id !== itemId);
     if (items.length !== q.items.length) {
-      this.updateQueue(key, { items }, `item:${key}:${itemId}`);
+      const removed = q.items.find((item) => item.id === itemId);
+      const endLoop = removed.isAutoLoop && removed.status !== 'done' && items.every((item) => item.status === 'done');
+      this.updateQueue(key, { items, continuousMode: q.continuousMode && !endLoop }, `item:${key}:${itemId}`);
       return true;
     }
     return false;
@@ -598,4 +681,4 @@ class Store {
   }
 }
 
-module.exports = { Store, detectDefaultPaths, defaultSettings, defaultGuardrails, defaultWorkdayMode, defaultDrainMode, defaultQuickChips };
+module.exports = { Store, isWriteError, detectDefaultPaths, defaultSettings, defaultGuardrails, defaultWorkdayMode, defaultDrainMode, defaultQuickChips };

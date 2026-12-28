@@ -3,6 +3,7 @@ const { StringDecoder } = require('string_decoder');
 
 const BLOCK_SIZE = 256 * 1024;
 const MAX_LINE = 4 * 1024 * 1024;
+const TURN_STARTED = '原回合已启动，等待指令回执。';
 const QUOTA_ERROR = /\b429\b|usage[\s_-]*limit|out of credits|rate[\s_-]*limit|quota[\s_-]*(exceeded|exhausted|reached|limit)|out\s+of\s+(its\s+)?allowance|not\s+asked\s+again\s+before|insufficient[_\s-]*quota|too\s+many\s+requests|resource[_\s-]*exhausted|额度用尽|已达上限|已达到使用上限|限流/i;
 
 function isQuotaErrorText(text) {
@@ -90,7 +91,7 @@ async function* readBackwards(file, end, includeAnswers = false) {
         if (!/task_complete|task_started|turn_aborted/.test(prefix) &&
             !(includeAnswers && /item_completed|response_item|agent_message|compacted/.test(prefix))) continue;
         const record = parseRecord(line);
-        if (record) yield record;
+        if (record) yield { ...record, offset: end + newline + 1 };
       }
       skipping ||= right > MAX_LINE;
       tail = skipping ? Buffer.alloc(0) : Buffer.from(block.subarray(0, right));
@@ -155,8 +156,33 @@ async function latestProgress(file, threadId, targetTurnId) {
   return null;
 }
 
-function monitorRollout(file, { threadId, promptText, onAccepted, onProgress, startTimeout = 45000, interval = 500 }) {
-  let offset = rolloutSize(file, threadId);
+// Re-read the original turn from its exact byte boundary. A newer turn, a
+// rewritten file or a missing receipt must never trigger a fresh submission.
+async function reconnectRollout(file, options) {
+  const { threadId, expectedTurnId } = options;
+  const size = rolloutSize(file, threadId);
+  for await (const { event, turnId, offset } of readBackwards(file, size)) {
+    if (!['task_started', 'turn_aborted', 'task_complete'].includes(event.type)) continue;
+    if (turnId !== expectedTurnId || (event.thread_id && event.thread_id !== threadId)) break;
+    if (event.type !== 'task_started') continue;
+    return monitorRollout(file, { ...options, startOffset: offset });
+  }
+  throw new Error('无法核对之前执行的 Codex 回合，请检查原对话。');
+}
+
+function monitorRollout(file, {
+  threadId, promptText, onAccepted, onProgress, onPending, onCompaction, checkActivity, checkDesktop,
+  startTimeout = 45000, interval = 500, expectedTurnId, startOffset, awaitingReceipt = false,
+}) {
+  const size = rolloutSize(file, threadId);
+  const submittedAt = Date.now();
+  let activitySince = submittedAt;
+  let routeActivity = null;
+  let desktopClosed = false;
+  let pendingHint = '';
+  let reportedHint = '';
+  let reportedTurnId = null;
+  let offset = startOffset ?? size;
   const decoder = new StringDecoder('utf8');
   const expected = promptText.trim().replace(/\r\n/g, '\n');
   let turnId = null;
@@ -182,6 +208,14 @@ function monitorRollout(file, { threadId, promptText, onAccepted, onProgress, st
     finish({ ok: false, lastError, quotaExhausted });
   }
 
+  function reportPending() {
+    if (accepted || settled || !pendingHint || (expectedTurnId && !awaitingReceipt)) return;
+    if (reportedHint === pendingHint && reportedTurnId === turnId) return;
+    reportedHint = pendingHint;
+    reportedTurnId = turnId;
+    onPending?.(turnId, pendingHint);
+  }
+
   function consume(line) {
     const parsed = parseRecord(line);
     if (!parsed) return;
@@ -189,11 +223,16 @@ function monitorRollout(file, { threadId, promptText, onAccepted, onProgress, st
     if (event.thread_id && event.thread_id !== threadId) return;
 
     if (event.type === 'task_started') {
-      if (!id || (turnId && turnId !== id)) {
+      if (!id || (expectedTurnId && id !== expectedTurnId) || (turnId && turnId !== id)) {
         fail('原对话回合发生变化，请核对发送结果。');
         return;
       }
-      turnId = id;
+      if (!turnId) {
+        turnId = id;
+        const startedAt = Date.parse(timestamp);
+        if (Number.isFinite(startedAt)) activitySince = expectedTurnId ? startedAt : Math.max(startedAt, submittedAt);
+        pendingHint = TURN_STARTED;
+      }
       return;
     }
     if (!turnId || (id && id !== turnId)) return;
@@ -202,12 +241,23 @@ function monitorRollout(file, { threadId, promptText, onAccepted, onProgress, st
     // Only text after that boundary may stand in for an empty task_complete.
     if (event.type === 'compacted' || item?.type === 'ContextCompaction') {
       finalAnswer = '';
+      if (!accepted) {
+        pendingHint = event.type === 'item_started' ? '正在压缩上下文，等待指令回执。' : '上下文已压缩，等待指令回执。';
+        if (event.type === 'item_completed') {
+          const elapsed = event.completed_at_ms - event.started_at_ms;
+          onCompaction?.(Number.isFinite(elapsed) && elapsed > 0 ? elapsed : null);
+        }
+      }
       return;
     }
 
     // Match the submitted prompt as well as the turn. Environment and tool
     // messages may also be represented as user-role response items.
     if (!accepted) {
+      if ((event.type === 'token_count' || (event.type === 'token_usage_record' &&
+          event.payload?.thread_id === threadId && event.payload.turn_id === turnId)) && pendingHint === TURN_STARTED) {
+        pendingHint = '原回合已有用量记录，等待指令回执，可能正在压缩上下文。';
+      }
       const isPrompt = item?.type === 'UserMessage' || item?.role === 'user' || event.type === 'user_message';
       if (isPrompt) {
         const text = messageText(item?.content || event.message).replace(/\r\n/g, '\n');
@@ -215,7 +265,7 @@ function monitorRollout(file, { threadId, promptText, onAccepted, onProgress, st
           accepted = true;
           clearTimeout(timeout);
           onAccepted?.(turnId);
-        } else if (item?.type === 'UserMessage' || event.type === 'user_message') {
+        } else if (event.type === 'user_message' || (item?.type === 'UserMessage' && event.type === 'item_completed')) {
           fail('原对话收到的内容与排队指令不符，请核对后重试。');
         }
         return;
@@ -280,6 +330,7 @@ function monitorRollout(file, { threadId, promptText, onAccepted, onProgress, st
           pending = '';
         }
       }
+      reportPending();
     } catch {
       fail('无法读取原对话记录，请核对本轮结果。');
     } finally {
@@ -287,11 +338,51 @@ function monitorRollout(file, { threadId, promptText, onAccepted, onProgress, st
     }
   }
 
-  const timer = setInterval(poll, interval);
-  const timeout = setTimeout(() => {
+  // Codex can write task_started before compaction and the user message only
+  // afterwards. A live turn or a matching route keeps the original watcher
+  // for this thread. Only the prompt can authorize acceptance or stop.
+  async function verifyActivity() {
     poll();
-    if (!accepted) fail('未收到原对话的发送回执，请核对后重试。');
-  }, startTimeout);
+    if (accepted || settled) return;
+    const before = offset;
+    let activity;
+    let closed = false;
+    try {
+      activity = await checkActivity?.(activitySince);
+    } catch { /* Older Magpie versions may not expose per-session usage. */ }
+    poll();
+    if (accepted || settled) return;
+    if (activity && (!routeActivity || activity.time > routeActivity.time)) {
+      routeActivity = activity;
+      pendingHint = activity.compact ? 'Magpie 已记录本对话的上下文压缩，等待指令回执。'
+        : 'Magpie 已记录本对话的用量，等待指令回执。';
+      reportPending();
+      desktopClosed = false;
+    } else if (!turnId && !routeActivity) {
+      return fail('未收到原对话的发送回执，请核对后重试。');
+    } else {
+      try {
+        closed = (await checkDesktop?.()) === false;
+      } catch { /* An unavailable desktop check is not evidence of closure. */ }
+      poll();
+      if (accepted || settled) return;
+      if (closed && desktopClosed && before === offset) {
+        return fail('Codex 桌面端已关闭，未能核对指令回执，请检查原对话。');
+      }
+      desktopClosed = closed && before === offset;
+    }
+    timeout = setTimeout(verifyActivity, startTimeout);
+  }
+
+  const timer = setInterval(poll, interval);
+  let timeout = setTimeout(verifyActivity, startTimeout);
+
+  if (expectedTurnId) {
+    poll();
+    if (!accepted && !(awaitingReceipt && turnId === expectedTurnId)) {
+      fail('无法核对之前发送的指令，请检查原对话。');
+    }
+  }
 
   return {
     promise,
@@ -308,4 +399,4 @@ function monitorRollout(file, { threadId, promptText, onAccepted, onProgress, st
   };
 }
 
-module.exports = { lastTurnEvent, monitorRollout, latestConclusion, latestProgress, isQuotaErrorText, messageText };
+module.exports = { lastTurnEvent, monitorRollout, reconnectRollout, latestConclusion, latestProgress, isQuotaErrorText, messageText };

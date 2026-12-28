@@ -217,7 +217,7 @@ function pingAccounts(snapshot) {
   if (!snapshot || snapshot.error) return [];
   return (snapshot.codex?.accounts || []).filter((account) =>
     account.pin && account.hasAccountPin !== false && !account.isFree && !account.isExpired &&
-    !account.ignored && !account.isDisabledByUser && fiveHourWindow(account)
+    !account.ignored && !account.isDisabledByUser && !account.incomplete && fiveHourWindow(account)
   );
 }
 
@@ -232,7 +232,6 @@ function nextRound(record, account, schedule, now, manual) {
   const resetMs = Date.parse(window.resetsAt);
   const used = Number(window.used);
   const canPing = used === 0 && account.available !== false && !account.weeklyReserved;
-  if (manual) return canPing ? (record.round1At ? 2 : 1) : 0;
 
   if (!record.round1At) {
     if (used > 0 && resetMs > now) {
@@ -244,7 +243,7 @@ function nextRound(record, account, schedule, now, manual) {
     return 0;
   }
 
-  if (!schedule.secondRound || record.round2At) return 0;
+  if (record.round2At || (!manual && !schedule.secondRound)) return 0;
   // A zero-usage window may report a moving "now + 5h" estimate. Keep the
   // first target across these updates and restarts until Magpie sees usage.
   let firstReset = record.firstResetMs || Date.parse(record.round1At) + FIVE_HOURS_MS;
@@ -258,7 +257,10 @@ function nextRound(record, account, schedule, now, manual) {
     firstReset = resetMs;
   }
   setSecondRound(record, firstReset, schedule);
-  return canPing && record.round2TargetAt && now >= Date.parse(record.round2TargetAt) ? 2 : 0;
+  // A manual check can run outside scheduled hours, but a stale zero-usage
+  // reading must not turn the same window into another successful round.
+  const due = manual ? firstReset + schedule.delay : Date.parse(record.round2TargetAt);
+  return canPing && now >= due ? 2 : 0;
 }
 
 class WorkdayPinger {
@@ -310,6 +312,8 @@ class WorkdayPinger {
   }
 
   async checkAndPing({ manual = false } = {}) {
+    if (this.scheduler.stopped) return { ok: true, pinged: 0 };
+    if (this.scheduler.store.pendingWrite) return { ok: false, error: '正在重试保存运行状态' };
     if (this.busy) return { ok: false, error: '正在执行自动打点，请稍候' };
     const settings = this.scheduler.store.getSettings();
     if (!manual && !workdaySchedule(settings, new Date()).active) return { ok: true, pinged: 0 };
@@ -318,6 +322,8 @@ class WorkdayPinger {
     this.busy = true;
     try {
       const snapshot = await this.scheduler.refreshQuota(manual);
+      if (this.scheduler.stopped) return { ok: true, pinged: 0 };
+      if (this.scheduler.store.pendingWrite) return { ok: false, error: '正在重试保存运行状态' };
       const current = this.scheduler.store.getSettings();
       const now = new Date();
       const schedule = workdaySchedule(current, now);
@@ -325,22 +331,24 @@ class WorkdayPinger {
       if (snapshot?.error) return { ok: false, error: 'Magpie 暂时无法读取额度' };
       this.ensureToday(now);
       const accounts = this.dayState.accounts;
-      const toPing = [];
+      const toPing = new Map();
       for (const account of pingAccounts(snapshot)) {
-        if (current.disabledPins?.includes(account.pin)) continue;
+        if (current.disabledPins?.includes(account.pin) || toPing.has(account.pin)) continue;
         const record = accounts[account.pin] ||= {};
         const round = nextRound(record, account, schedule, now.getTime(), manual);
         if (!round || (!manual && now - record.lastAttemptMs < 120000)) continue;
         record.lastAttemptMs = now.getTime();
-        toPing.push({ account, record, round });
+        toPing.set(account.pin, { account, record, round });
       }
       this.scheduler.store.saveWorkdayPings(this.dayState);
-      if (!toPing.length) return { ok: true, pinged: 0 };
+      if (this.scheduler.store.pendingWrite) return { ok: false, error: '打点记录等待保存，稍后重试' };
+      if (snapshot?.codex?.incomplete) return { ok: false, error: snapshot.codex.reason };
+      if (!toPing.size) return { ok: true, pinged: 0 };
 
       this.scheduler.emitState();
       const prompt = current.workdayMode?.pingPrompt || '你好';
       let pinged = 0;
-      await Promise.all(toPing.map(async ({ account, record, round }) => {
+      await Promise.all(Array.from(toPing.values(), async ({ account, record, round }) => {
         try {
           this.addHistory('info', `第 ${round} 轮 · 正在向 ${account.user} 发送「${prompt}」`);
           await this.sendPing(current, account, prompt);

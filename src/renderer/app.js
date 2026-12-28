@@ -369,6 +369,10 @@ function renderQuotaCard() {
       card.classList.add('state-error');
       $('codex-hero-status').textContent = '无启用付费号';
       $('codex-countdown').hidden = true;
+    } else if (c.incomplete) {
+      card.classList.add('state-wait');
+      $('codex-hero-status').textContent = 'Codex 额度未同步';
+      $('codex-countdown').hidden = true;
     } else {
       card.classList.add('state-wait');
       $('codex-hero-status').textContent = 'Codex 付费池冷却中';
@@ -435,10 +439,13 @@ function renderConversationList() {
     if (head) {
       if (head.stopState) queuePill = `<span class="queue-pill waiting">${head.stopState === 'pending' ? '停止中' : '停止待确认'}</span>`;
       else if (c.queue.paused) queuePill = `<span class="queue-pill waiting">暂停 ${activeItems.length}</span>`;
-      else if (head.status === 'running') queuePill = `<span class="queue-pill running">执行 ${activeItems.length}</span>`;
+      else if (head.status === 'running' && !head.turnAccepted) queuePill = `<span class="queue-pill waiting">${head.receiptHint ? '等回执' : '发送中'}</span>`;
+      else if (head.status === 'running') queuePill = '<span class="queue-pill running">执行中</span>';
+      else if (head.status === 'waiting_idle') queuePill = '<span class="queue-pill waiting">等原对话</span>';
+      else if (c.queue.waitingForWindow) queuePill = '<span class="queue-pill waiting">等窗口</span>';
       else if (head.needsConfirmation) queuePill = '<span class="queue-pill waiting">待确认</span>';
       else if (head.status === 'waiting_desktop') queuePill = '<span class="queue-pill waiting">等待重试</span>';
-      else if (head.status === 'waiting_quota' || head.status === 'waiting_idle') queuePill = `<span class="queue-pill waiting">待发 ${activeItems.length}</span>`;
+      else if (head.status === 'waiting_quota') queuePill = `<span class="queue-pill waiting">待发 ${activeItems.length}</span>`;
       else if (head.status === 'failed' || head.status === 'waiting_window') queuePill = `<span class="queue-pill failed">暂停 ${activeItems.length}</span>`;
       else queuePill = `<span class="queue-pill queued">${activeItems.length}</span>`;
     } else if (c.queue?.continuousMode) {
@@ -456,6 +463,7 @@ function renderConversationList() {
             <span class="conv-item-title">${escapeHtml(c.title)}</span>
           </div>
           <div class="conv-item-badges">
+            ${c.queue?.weight ? `<span class="conv-weight" title="对话权重 ${c.queue.weight}" aria-label="权重 ${c.queue.weight}">${c.queue.weight}</span>` : ''}
             ${alertBadge}
             ${queuePill}
           </div>
@@ -490,6 +498,11 @@ function renderGuardrailStrip() {
   pill.textContent = mode === 'drain' ? '榨干中' : '工作日';
 
   strip.classList.remove('blocked', 'drain', 'workday_active', 'workday_protected');
+  if (appState.pendingWrite) {
+    strip.classList.add('blocked');
+    textEl.textContent = '运行状态暂存于内存，正在重试保存。新任务暂缓发送，请保持软件开启。';
+    return;
+  }
   if (ms.bannerTone && ms.bannerTone !== 'neutral') strip.classList.add(ms.bannerTone);
 
   let clock = '';
@@ -661,6 +674,9 @@ function renderActiveConversation() {
   $('btn-delete-virtual').disabled = head?.status === 'running';
   $('btn-toggle-conv-pause').disabled = Boolean(head?.stopState);
   $('btn-toggle-conv-pause').textContent = head?.stopState ? '已暂停排队' : q.paused ? '恢复' : '暂停';
+  const weightSelect = $('conv-weight');
+  const weight = String(q.weight || 0);
+  if (!weightSelect.disabled && weightSelect.value !== weight) weightSelect.value = weight;
   renderProgress(conv, head);
   renderConclusion(conv, doneItems);
 
@@ -669,18 +685,24 @@ function renderActiveConversation() {
   const mode = conv.executor === 'antigravity' ? q.agyModeStatus || appState.agyModeStatus : appState.modeStatus;
   const protectedHead = head && !q.paused && head.status !== 'running' && mode?.blocked;
   const showIssue = head?.status === 'failed' || head?.status?.startsWith('waiting_') || head?.stopState || q.paused;
-  issue.textContent = showIssue && head?.lastError ? head.lastError : protectedHead ? mode.reason : '';
+  const receiptHint = head?.status === 'running' && !head.turnAccepted && !head.stopState && head.receiptHint;
+  issue.textContent = receiptHint || (showIssue && head?.lastError ? head.lastError : protectedHead ? mode.reason : '');
   issue.hidden = !issue.textContent;
   issue.classList.toggle('wait', head?.status !== 'failed' || Boolean(head?.needsConfirmation));
   statePill.className = 'state-pill';
   if (head?.stopState) { statePill.classList.add('wait'); statePill.textContent = stopLabel; }
   else if (headEditing) { statePill.classList.add('wait'); statePill.textContent = '等待保存'; }
   else if (head?.needsConfirmation) { statePill.classList.add('wait'); statePill.textContent = '发送待确认'; }
+  else if (receiptHint) { statePill.classList.add('wait'); statePill.textContent = '等待回执'; }
   else if (q.paused || (!summary.schedulerEnabled && head && head.status !== 'running')) statePill.textContent = conv.externalBusy ? '排队暂停 · 对话运行中' : '已暂停';
-  else if (head?.status === 'running') { statePill.classList.add('ok'); statePill.textContent = '执行中'; }
+  else if (head?.status === 'running') { statePill.classList.add('ok'); statePill.textContent = head.turnAccepted ? '执行中' : '发送中'; }
   else if (protectedHead) { statePill.classList.add('wait'); statePill.textContent = '保护暂停'; }
+  else if (q.waitingForWindow) { statePill.classList.add('wait'); statePill.textContent = '等窗口'; }
   else if (head?.status === 'waiting_quota') { statePill.classList.add('wait'); statePill.textContent = head.nextRetryAt ? `等 ${formatClock(head.nextRetryAt)}` : '等额度'; }
-  else if (head?.status === 'waiting_idle' || waitingForDesktop) { statePill.classList.add('wait'); statePill.textContent = waitingForDesktop ? '等待重试' : '等桌面端完成'; }
+  else if (head?.status === 'waiting_idle' || waitingForDesktop) {
+    statePill.classList.add('wait');
+    statePill.textContent = waitingForDesktop ? '等待重试' : '等原对话完成';
+  }
   else if (head?.status === 'waiting_window') { statePill.classList.add('alert'); statePill.textContent = '保护暂停'; }
   else if (head?.status === 'failed') { statePill.classList.add('alert'); statePill.textContent = '异常暂停'; }
   else if (conv.externalBusy) { statePill.classList.add('wait'); statePill.textContent = '桌面端运行中'; }
@@ -700,7 +722,7 @@ function renderActiveConversation() {
   const itemsEl = $('queue-items');
   itemsEl.hidden = activeItems.length === 0 && doneItems.length > 0;
   if (activeItems.length === 0) {
-    itemsEl.innerHTML = `<div class="queue-empty-hint">暂无排队指令，在下方输入或点快捷按钮添加</div>`;
+    itemsEl.innerHTML = `<div class="queue-empty-hint">暂无队列指令，在下方输入或点快捷按钮添加</div>`;
   } else {
     const template = document.createElement('template');
     template.innerHTML = activeItems
@@ -711,17 +733,19 @@ function renderActiveConversation() {
         if (item.stopState) statusLabel = stopLabel;
         else if (isEditing) statusLabel = '编辑中';
         else if (item.needsConfirmation) statusLabel = '待确认';
+        else if (item.status === 'running' && item.receiptHint) statusLabel = '原窗口 · 等待回执';
         else if (item.status === 'running') {
           const route = deliveryLabel(item, conv.executor);
           statusLabel = route ? route + (item.turnAccepted ? ' · 已收到，执行中' : ' · 等待确认') : '正在检测 Codex';
         }
         else if (q.paused || !summary.schedulerEnabled) statusLabel = '已暂停';
         else if (item.status === 'waiting_quota') statusLabel = item.nextRetryAt ? `等 ${formatClock(item.nextRetryAt)} (${formatCountdown(Date.parse(item.nextRetryAt))})` : '等额度';
-        else if (item.status === 'waiting_idle') statusLabel = '等桌面端完成';
+        else if (item.status === 'waiting_idle') statusLabel = '等原对话完成';
         else if (item.status === 'waiting_desktop') statusLabel = '等待重试';
         else if (item.status === 'waiting_window') statusLabel = '保护暂停';
         else if (item.status === 'failed') statusLabel = '失败';
         else if (mode?.blocked) statusLabel = '等待保护结束';
+        else if (idx === 0 && q.waitingForWindow) statusLabel = '等窗口';
         else statusLabel = idx === 0 ? '即将发送' : `等 #${num - 1} 完成`;
 
         const buttons = [];
@@ -731,7 +755,6 @@ function renderActiveConversation() {
           if (idx > 0) buttons.push('<button type="button" class="btn-mini" data-act="up">↑</button>');
           if (idx < activeItems.length - 1) buttons.push('<button type="button" class="btn-mini" data-act="down">↓</button>');
           if (item.status === 'failed') buttons.push(`<button type="button" class="btn-mini btn-mini-accent" data-act="retry">${item.needsConfirmation ? '核对后重试' : '重试'}</button>`);
-          else if (idx === 0) buttons.push('<button type="button" class="btn-mini" data-act="runNow">立即发</button>');
           buttons.push('<button type="button" class="btn-mini" data-act="edit">编辑</button>');
           buttons.push('<button type="button" class="btn-danger-ghost" data-act="remove">删</button>');
         }
@@ -814,7 +837,7 @@ function renderActiveConversation() {
       .join('');
   }
 
-  $('composer-input').placeholder = `发给「${conv.title}」的排队指令（Enter 发送 · Shift+Enter 换行 · ↑ 复制上一条）...`;
+  $('composer-input').placeholder = `发给「${conv.title}」的队列指令（Enter 加入队列 · Shift+Enter 换行 · ↑ 复制上一条）...`;
   renderQuickChips();
   renderMiniLogs();
 }
@@ -972,20 +995,19 @@ function renderPoolAndModes() {
 
         const rec = pingAccounts[acc.pin] || {};
         let pingTag = `打点 ${wd.pingStartTime || wd.workStart || '10:00'}`;
-        if (isDrain || !wd.autoPingEnabled || acc.ignored || acc.isExpired) pingTag = '';
+        if (isDrain || !wd.autoPingEnabled || acc.ignored || acc.isExpired || acc.incomplete) pingTag = '';
         else if (rec.lastError) pingTag = '打点失败';
         else if (rec.round2At) pingTag = rec.round2Status === 'active' ? '第二轮已在用' : '第二轮已发送';
         else if (rec.round2TargetAt && wd.pingSecondRound !== false) pingTag = `下轮打点 ${formatClock(rec.round2TargetAt)}`;
         else if (rec.round1At) pingTag = rec.round1Status === 'active' ? '首轮已在用' : '首轮已发送';
 
         const stateCls = acc.available ? 'ok' : 'wait';
-        const stateTxt = acc.isDisabledByUser
-          ? '已排除'
-          : acc.available
-            ? '可用'
-            : acc.blockedUntil
-              ? `${formatClock(acc.blockedUntil)} 恢复`
-              : '满额';
+        let stateTxt = '满额';
+        if (acc.isDisabledByUser) stateTxt = '已排除';
+        else if (acc.isExpired) stateTxt = '已过期';
+        else if (acc.incomplete) stateTxt = '额度未同步';
+        else if (acc.available) stateTxt = '可用';
+        else if (acc.blockedUntil) stateTxt = `${formatClock(acc.blockedUntil)} 恢复`;
 
         return `
           <div class="pool-card ${acc.isDisabledByUser ? 'disabled' : ''}">
@@ -1216,7 +1238,7 @@ async function handleQueueAction(event) {
         delete drafts[name];
         appState = res.state;
         renderAll();
-        showToast('排队指令已保存');
+        showToast('队列指令已保存');
       });
     } finally {
       saving.delete(name);
@@ -1228,12 +1250,7 @@ async function handleQueueAction(event) {
   if (act === 'up' || act === 'down') appState = await api.moveItem(conv.key, id, act);
   else if (act === 'remove') appState = await api.removeItem(conv.key, id);
   else if (act === 'retry') {
-    if (item.needsConfirmation && !confirm('已核对原对话，确认需要重新发送这条指令？')) return;
     appState = await api.retryItem(conv.key, id);
-  } else if (act === 'runNow') {
-    const res = await api.runItemNow(conv.key, id);
-    appState = res.state;
-    if (!res.ok) showToast(res.error);
   } else if (act === 'stopRun') await api.stopQueueRun(conv.key);
   renderAll();
 }
@@ -1268,7 +1285,7 @@ async function submitComposerText(textOverride = null) {
     renderAll();
     if (selectedKey === conv.key) $('queue-scroll').scrollTop = $('queue-scroll').scrollHeight;
   } catch (error) {
-    showToast(`加入排队失败，请重试。 ${error.message}`);
+    showToast(`加入队列失败，请重试。 ${error.message}`);
   } finally {
     saving.delete(name);
     if (selectedKey === conv.key) {
@@ -1405,6 +1422,21 @@ function bindEvents() {
     if (!conv) return;
     appState = await api.updateQueueSettings(conv.key, { paused: !conv.queue?.paused }, buildMetaForConv(conv));
     renderAll();
+  });
+  $('conv-weight').addEventListener('change', async (event) => {
+    const conv = getSelectedConversation();
+    if (!conv) return;
+    const select = event.currentTarget;
+    const weight = Number(select.value);
+    select.disabled = true;
+    try {
+      appState = await api.updateQueueSettings(conv.key, { weight }, buildMetaForConv(conv));
+    } catch (error) {
+      showToast(`权重保存失败，请重试。 ${error.message}`);
+    } finally {
+      select.disabled = false;
+      renderAll();
+    }
   });
   $('btn-conv-options').addEventListener('click', () => {
     const conv = getSelectedConversation();

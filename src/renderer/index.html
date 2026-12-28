@@ -105,6 +105,18 @@
               <div class="conv-head-actions">
                 <button class="btn-ghost btn-sm" id="btn-open-codex" hidden>原对话 ↗</button>
                 <button class="btn-ghost btn-sm" id="btn-toggle-conv-pause">暂停</button>
+                <select class="btn-ghost btn-sm" id="conv-weight" aria-label="对话权重" title="优先发送高权重对话，同权重按入队顺序发送。不同对话可并行执行。">
+                  <option value="0">权重 · 默认</option>
+                  <option value="1">权重 · 1</option>
+                  <option value="2">权重 · 2</option>
+                  <option value="3">权重 · 3</option>
+                  <option value="4">权重 · 4</option>
+                  <option value="5">权重 · 5</option>
+                  <option value="6">权重 · 6</option>
+                  <option value="7">权重 · 7</option>
+                  <option value="8">权重 · 8</option>
+                  <option value="9">权重 · 9</option>
+                </select>
                 <button class="btn-ghost btn-sm" id="btn-conv-options">模型</button>
                 <button class="btn-danger-ghost" id="btn-delete-virtual" hidden>删除</button>
               </div>
@@ -182,8 +194,8 @@
                 <button type="button" class="chip-edit-btn" id="btn-manage-chips" title="新增、编辑或删除快捷指令">✎ 管理</button>
               </div>
               <div class="composer-input-wrap">
-                <textarea id="composer-input" rows="2" placeholder="输入指令按 Enter 加入排队（Shift+Enter 换行 · ↑ 复制上一条）..."></textarea>
-                <button class="btn-primary composer-send-btn" id="btn-enqueue">加入排队</button>
+                <textarea id="composer-input" rows="2" placeholder="输入指令按 Enter 加入队列（Shift+Enter 换行 · ↑ 复制上一条）..."></textarea>
+                <button class="btn-primary composer-send-btn" id="btn-enqueue">加入队列</button>
               </div>
             </div>
 

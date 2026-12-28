@@ -1,5 +1,6 @@
 const { spawn } = require('child_process');
 const { checkBinaryAvailable } = require('./magpie');
+const { isWeeklyWindow } = require('./modes');
 
 const AGY_PING_REASON = '已跳过 Gemini 打点。当前 agy 无法确认发送后不保存会话。';
 
@@ -142,20 +143,26 @@ function getAgyQuota(usage, model = '', weeklyReserve = 0) {
   const label = otherGroup ? 'Claude / GPT' : 'Gemini';
   const matchesGroup = otherGroup ? /claude|gpt/i : /gemini/i;
   const windows = (usage?.windows || []).filter((w) => !w.group || matchesGroup.test(w.group));
-  const fiveHour = windows.find((w) => /five[ _-]?hour|5\s*(?:h|小时)/i.test(w.window + ' ' + w.name));
-  const weekly = windows.find((w) => /week|7\s*(?:d|天)|周/i.test(w.window + ' ' + w.name));
+  const isFiveHour = (w) => /five[ _-]?hour|5\s*(?:h|小时)/i.test(w.window + ' ' + w.name);
+  const isWeekly = (w) => isWeeklyWindow(w.window + ' ' + w.name);
+  const fiveHour = windows.find(isFiveHour);
+  const weekly = windows.filter(isWeekly).sort((a, b) => (a.remaining ?? -1) - (b.remaining ?? -1))[0];
   const known = windows.filter((w) => Number.isFinite(w.remaining));
-  const exhausted = known.filter((w) => w.remaining <= (w === weekly ? weeklyReserve : 0));
+  const incomplete = Boolean(usage?.error) || !usage?.connected || !known.length ||
+    windows.some((w) => (isFiveHour(w) || isWeekly(w)) && !Number.isFinite(w.remaining));
+  const exhausted = known.filter((w) => w.remaining <= (isWeekly(w) ? weeklyReserve : 0));
   const resets = exhausted.map((w) => Date.parse(w.resetsAt)).filter(Number.isFinite);
   const nextResetMs = resets.length ? Math.max(...resets) : null;
   let reason = '';
   if (usage?.error) reason = 'agy 额度查询失败，' + usage.error.slice(0, 160);
   else if (!usage?.connected || !known.length) reason = 'agy 未返回 ' + label + ' 可用额度，等待重新查询。';
+  else if (incomplete) reason = label + ' 额度数据不完整，等待重新查询。';
   else if (exhausted.length) {
-    const limit = exhausted.includes(weekly) ? '周额度' : '额度';
-    reason = label + ' ' + limit + (weekly?.remaining > 0 && exhausted.includes(weekly) ? '已达预留值' : '已用尽');
+    const blockedWeek = exhausted.includes(weekly) ? weekly : null;
+    const limit = blockedWeek ? '周额度' : '额度';
+    reason = label + ' ' + limit + (blockedWeek?.remaining > 0 ? '已达预留值' : '已用尽');
   }
-  return { label, fiveHour, weekly, hasQuota: !reason, reason, nextResetMs };
+  return { label, fiveHour, weekly, incomplete, hasQuota: !reason, reason, nextResetMs };
 }
 
 /**
